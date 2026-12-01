@@ -234,6 +234,7 @@ func cloneRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule)
 		out[i] = internalconfig.RequestScopedErrorRule{
 			Status: r.Status,
 			Action: r.Action,
+			Scope:  r.Scope,
 		}
 		if len(r.Match) > 0 {
 			out[i].Match = append([]string(nil), r.Match...)
@@ -262,6 +263,9 @@ func MatchRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule,
 
 	for _, rule := range rules {
 		if rule.Status <= 0 || rule.Status != statusCode {
+			continue
+		}
+		if !requestScopedRuleScopeMatches(rule.Scope, err) {
 			continue
 		}
 		if len(rule.Match) == 0 && len(rule.MatchRegexr) == 0 {
@@ -448,6 +452,33 @@ func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 		return "", false
 	}
 	return MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
+}
+
+// requestScopedRuleScopeMatches applies a rule's scope: "credential" matches
+// only credential-scoped errors, "model" only the others, empty both. An
+// unknown scope never matches, so a typo cannot widen a rule.
+func requestScopedRuleScopeMatches(scope string, err error) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "":
+		return true
+	case "credential":
+		return isCredentialScopedError(err)
+	case "model":
+		return !isCredentialScopedError(err)
+	default:
+		return false
+	}
+}
+
+// isMarkedNotCredentialScoped reports an error that says, through
+// IsCredentialScoped() == false, that it is not the account's own limit. An
+// error without the method is unmarked and reports false.
+func isMarkedNotCredentialScoped(err error) bool {
+	type credentialScopedProvider interface {
+		IsCredentialScoped() bool
+	}
+	var csp credentialScopedProvider
+	return errors.As(err, &csp) && csp != nil && !isCredentialScopedError(err)
 }
 
 func applyRequestScopedActionToResult(err error, action string, okAction bool, result *Result) {

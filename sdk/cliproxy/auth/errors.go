@@ -290,6 +290,7 @@ type authUnavailableError struct {
 	cause      error
 	base       *Error
 	retryAfter time.Duration
+	held       bool // fork: a held-session refusal with its own reset; no cause, so no "last upstream error" text
 }
 
 func newAuthUnavailableError(next, now time.Time) error {

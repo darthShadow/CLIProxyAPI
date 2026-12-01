@@ -1422,6 +1422,9 @@ type SessionAffinitySelector struct {
 	rebindOnQuotaOnly   bool
 	rebindOnNever       bool
 	rebindOnNeverModels atomic.Pointer[map[string]struct{}]
+	// hold keeps a bound session on its credential; see SessionAffinityConfig.Hold.
+	hold   bool
+	bindMu sync.Mutex
 }
 
 const (
@@ -1680,6 +1683,17 @@ type SessionAffinityConfig struct {
 	SubagentAffinity *bool
 	RebindOn         string
 	RebindOnModels   []string
+	// Hold keeps a bound session on its credential. The binding key names the
+	// credential provider instead of the model, and the first binding of a session
+	// wins under a lock. A session whose credential is unavailable gets an error
+	// instead of a new credential, except that a confirmed Claude Code compaction
+	// request moves it off a credential that rests on a plan limit. While another
+	// credential is available, other confirmed Claude Code requests on that session,
+	// except count_tokens, get a local 400 prompt-too-long error so that Claude Code
+	// compacts. A session also re-ranks its credentials at every compaction Claude
+	// Code confirms, and moves when another credential ranks first, unless the
+	// never rebind policy applies.
+	Hold bool
 }
 
 // NewSessionAffinitySelector creates a new session-aware selector.
@@ -1711,10 +1725,31 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 		subagentAffinity:  subagentAffinity,
 		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
 		rebindOnNever:     rebindMode == SessionAffinityRebindOnNever,
+		hold:              cfg.Hold,
 	}
 	cache.protectModel = selector.isPerModelRebindNever
 	selector.SetRebindOnModels(cfg.RebindOnModels)
 	return selector
+}
+
+// heldSessionScope returns the binding scope used in hold mode: the one executor
+// provider shared by every candidate, or "" when the candidates span providers.
+func heldSessionScope(auths []*Auth) string {
+	scope := ""
+	for _, candidate := range auths {
+		key := executorKeyFromAuth(candidate)
+		if scope == "" {
+			scope = key
+			continue
+		}
+		if key != scope {
+			return ""
+		}
+	}
+	if scope == "" {
+		return ""
+	}
+	return "provider:" + scope
 }
 
 // Trees returns a backward-compatible in-memory session tree store.
@@ -1729,7 +1764,8 @@ func (s *SessionAffinitySelector) Trees() *cliproxysession.InMemorySessionTreeSt
 // matcher before retaining the legacy derived/hash fallback behavior.
 //
 // An established binding outranks credential priority: a bound credential that is still
-// available is reused even when a higher-priority credential recovers. Credential priority
+// available is reused even when a higher-priority credential recovers, except that a held
+// session re-ranks at every compaction Claude Code confirms. Credential priority
 // applies to cold bindings, requests without a session, and genuine bound-credential
 // failover, so the fallback selector only ever receives the highest available priority tier.
 //
@@ -1747,7 +1783,10 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	// Local bindings complete inside Pick; failed selections release speculative credit.
 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
 	entry := selectorLogEntry(ctx)
-	if isCountTokensOperationMetadata(opts.Metadata) {
+	// A held session's count_tokens takes the bound path, so a plan-limited binding
+	// refuses it instead of another credential serving it (fork: session-affinity-hold).
+	// if isCountTokensOperationMetadata(opts.Metadata) {
+	if isCountTokensOperationMetadata(opts.Metadata) && !s.hold {
 		now := time.Now()
 		availabilityCandidates := auths
 		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
@@ -1845,6 +1884,13 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	fallbackAuths := highestPriorityAuths(available)
 
 	modelKey := canonicalModelKey(model)
+	if s.hold {
+		if scope := heldSessionScope(auths); scope != "" {
+			modelKey = scope
+		}
+		s.bindMu.Lock()
+		defer s.bindMu.Unlock()
+	}
 	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	canonicalID := primaryID
 	cacheKey := sessionAffinityCacheKey(provider, primaryID, modelKey, callerScope)
@@ -1975,6 +2021,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 	}
 	if cacheHit {
+		if moved := s.heldSessionRepick(ctx, provider, model, opts, available, fallbackAuths, cachedAuthID, &reservation); moved != nil {
+			crossAccount := cachedCrossAccount || moved.ID != cachedAuthID
+			if crossAccount && opts.Metadata != nil {
+				opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+			}
+			bind(moved.ID, true, crossAccount)
+			entry.Infof("session-affinity: held session re-picked after a compaction | session=%s bound_auth=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, moved.ID, provider, model)
+			return moved, nil
+		}
 		for _, auth := range available {
 			if auth.ID == cachedAuthID {
 				if cachedCrossAccount && opts.Metadata != nil {
@@ -1993,6 +2048,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 		if err != nil {
 			return nil, err
+		}
+		if s.hold {
+			if errHeld := heldSessionRefusal(ctx, cachedAuthID, opts); errHeld != nil {
+				if isHeldSessionPromptTooLong(errHeld) {
+					entry.Infof("session-affinity: held session gets a local prompt-too-long at a plan-limited auth | session=%s bound_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, provider, model)
+				}
+				return nil, errHeld
+			}
+			entry.Infof("session-affinity: held session leaves a plan-limited auth at a compaction | session=%s bound_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, provider, model)
 		}
 		// Cached auth not available, reselect via fallback selector for even distribution
 		auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
@@ -2108,6 +2172,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			fallbackHit = cachedAuthID != ""
 		}
 		if fallbackHit {
+			if s.hold && (!isSubagent || s.subagentAffinity) && !authListContains(available, cachedAuthID) {
+				if errHeld := heldSessionRefusal(ctx, cachedAuthID, opts); errHeld != nil {
+					if isHeldSessionPromptTooLong(errHeld) {
+						entry.Infof("session-affinity: held session gets a local prompt-too-long at a plan-limited auth | session=%s bound_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, provider, model)
+					}
+					return nil, errHeld
+				}
+				entry.Infof("session-affinity: held session leaves a plan-limited auth at a compaction | session=%s bound_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, provider, model)
+			}
 			for _, auth := range available {
 				if auth.ID == cachedAuthID {
 					if !isSubagent || s.subagentAffinity {
@@ -2449,6 +2522,15 @@ func (s *SessionAffinitySelector) pickAntigravityKeepaliveReadOnly(
 	errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
 	entry.Infof("session-affinity: keepalive bound auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, errBound.Code, provider, model)
 	return nil, errBound
+}
+
+func authListContains(auths []*Auth, authID string) bool {
+	for _, auth := range auths {
+		if auth != nil && auth.ID == authID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, entry *log.Entry, reservation **weightedReservation, isKeepalive bool) (*Auth, bool, error) {
@@ -3424,6 +3506,11 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
 	}
 
+	if s.hold {
+		if scope := strings.TrimSpace(res.Provider); scope != "" {
+			nsModel = "provider:" + scope
+		}
+	}
 	callerScope := sessionMetadataString(res.Options.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	cacheKey := sessionAffinityCacheKey(ns, primaryID, nsModel, callerScope)
 	aliasIDs := make([]string, 0, len(explicitAliasIDs))
@@ -3476,6 +3563,10 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 
 	// Do not let a failure on the new credential restore an earlier owner.
 	if explicitID != "" && canonicalSchedulingProvider(res.Provider) == "antigravity" && isCrossAccountFailoverMetadata(res.Options.Metadata) {
+		return
+	}
+	if s.hold {
+		// A held session keeps its binding through failures.
 		return
 	}
 	s.cache.CompareAndDelete(cacheKey, res.AuthID)

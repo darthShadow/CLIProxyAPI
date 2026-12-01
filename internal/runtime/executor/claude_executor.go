@@ -429,6 +429,8 @@ func (e *ClaudeExecutor) ConfirmsNativeClaudeCode(ctx context.Context, headers h
 	return detection.Confirmed
 }
 
+var _ cliproxyauth.NativeClaudeCodeConfirmer = (*ClaudeExecutor)(nil)
+
 func NewClaudeExecutor(cfg *config.Config) *ClaudeExecutor {
 	return &ClaudeExecutor{
 		cfg:              cfg,

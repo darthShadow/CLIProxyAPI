@@ -486,6 +486,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			return resp, nil
 		}
 		if isTerminalRequestStopError(errExec) {
+			if refusal := m.heldSessionDiscoveryRefusal(ctx, normalized, retryModel, opts, errExec); refusal != nil {
+				return cliproxyexecutor.Response{}, refusal
+			}
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
 		if isCredentialTerminatedError(errExec) {
@@ -616,6 +619,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	ctx = context.WithValue(ctx, countRequestContextKey{}, true)
+	ctx = context.WithValue(ctx, heldSessionCountContextKey{}, true)
 	req, opts = cliproxysession.Enrich(req, opts)
 	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	ctx = coreusage.CaptureIdentity(ctx)
@@ -773,6 +777,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			return result, nil
 		}
 		if isTerminalRequestStopError(errStream) {
+			if refusal := m.heldSessionDiscoveryRefusal(ctx, normalized, retryModel, opts, errStream); refusal != nil {
+				return nil, refusal
+			}
 			// Keep stopped/terminated bootstrap failures as direct errors carrying
 			// upstream headers via streamHeaderError rather than streamErrorResult so
 			// outer bootstrap retries cannot replay an explicitly stopped request.
@@ -2140,8 +2147,19 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
-				if isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
+				// A count_tokens 429 that the executor marks as not the
+				// account's limit neither rests nor moves the session's
+				// account; it returns to the client. An unmarked or
+				// credential-scoped 429 takes upstream's path: it rests the
+				// account and fails over.
+				countThrottled := statusCodeFromError(errExec) == http.StatusTooManyRequests && isMarkedNotCredentialScoped(errExec)
+				if countThrottled || (isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown)) {
 					m.recordAvailabilityNeutralResult(execCtx, result)
+					if countThrottled {
+						// The terminal error carries the computed Retry-After.
+						errExec = annotateTrustedRetryAfterByHint(errExec)
+						return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
+					}
 				} else {
 					if isCredentialScopedError(errExec) && classifyAntigravityPolicyStopForProvider(provider, errExec) != antigravityPolicyStopRequestOnly {
 						result.CredentialScope = true
