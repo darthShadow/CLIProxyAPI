@@ -157,7 +157,10 @@ func TestCodexDuplexSummaryCredentialFailuresThroughManager(t *testing.T) {
 				t.Fatalf("terminal error = %v, want HTTP %d", terminal, status)
 			}
 			var scoped interface{ IsRequestScoped() bool }
-			if errors.As(terminal, &scoped) && scoped.IsRequestScoped() {
+			// 403 passes through as request-scoped: ruling 2026-10-01 "Billing pass-through covers statuses 402 and 403" (CM/charters/investigation-common.md:25).
+			passthrough := status == http.StatusForbidden
+			// if errors.As(terminal, &scoped) && scoped.IsRequestScoped() {
+			if isScoped := errors.As(terminal, &scoped) && scoped.IsRequestScoped(); isScoped != passthrough {
 				t.Fatalf("credential failure incorrectly classified as request-scoped: %v", terminal)
 			}
 			current, ok := manager.GetByID(id)
@@ -165,6 +168,13 @@ func TestCodexDuplexSummaryCredentialFailuresThroughManager(t *testing.T) {
 				t.Fatal("account disappeared")
 			}
 			state := current.ModelStates[model]
+			if passthrough {
+				// A pass-through 403 rests no account and no model (same ruling).
+				if current.Unavailable || (state != nil && state.Unavailable) {
+					t.Fatalf("HTTP %d pass-through cooled the account: %+v", status, state)
+				}
+				return
+			}
 			if state == nil || state.LastError == nil || state.LastError.HTTPStatus != status || state.LastError.IsRequestScoped() || !state.Unavailable || state.NextRetryAfter.IsZero() {
 				t.Fatalf("HTTP %d did not retain credential failure state: %+v", status, state)
 			}

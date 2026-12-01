@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -361,6 +362,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			consumedPayload = payload
 			if allowed, keepOpen := authorizePayload(payload, false); !allowed {
 				return keepOpen
+			}
+			if errGuard := admitCodexIncludedUsage(streamCtx, e.cfg, auth, time.Now()); errGuard != nil {
+				refusal := ojson.Parse(errGuard.Error()).Get("error")
+				eventID := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "event_id").String()))
+				return emitDuplexError(http.StatusTooManyRequests, refusal.Get("type").String(), refusal.Get("code").String(), "", refusal.Get("message").String(), eventID)
 			}
 			eventID := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "event_id").String()))
 			metadataMu.Lock()

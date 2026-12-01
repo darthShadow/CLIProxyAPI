@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -70,33 +71,63 @@ func TestCodexImageCompressionRejectedFallback(t *testing.T) {
 					// Custom headers must not relabel the plaintext fallback or direct body.
 					auth.Attributes = map[string]string{"header:Content-Encoding": "zstd"}
 					var output []byte
+					var errCall error
 					if stream {
 						result, errStream := executor.ExecuteStream(ctx, auth, req, opts)
-						if errStream != nil {
-							t.Fatal(errStream)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
+						errCall = errStream
+						if errStream == nil {
+							for chunk := range result.Chunks {
+								if chunk.Err != nil {
+									t.Fatal(chunk.Err)
+								}
+								output = append(output, chunk.Payload...)
 							}
-							output = append(output, chunk.Payload...)
 						}
+						// if errStream != nil {
+						// t.Fatal(errStream)
+						// }
+						// for chunk := range result.Chunks {
+						// if chunk.Err != nil {
+						// t.Fatal(chunk.Err)
+						// 	}
+						// output = append(output, chunk.Payload...)
+						// }
 					} else {
 						result, errExecute := executor.Execute(ctx, auth, req, opts)
-						if errExecute != nil {
-							t.Fatal(errExecute)
-						}
+						errCall = errExecute
 						output = result.Payload
+						// if errExecute != nil {
+						// t.Fatal(errExecute)
+						// }
+						// output = result.Payload
+					}
+					if !direct {
+						var statusErr interface{ StatusCode() int }
+						if !errors.As(errCall, &statusErr) || statusErr.StatusCode() != status {
+							t.Fatalf("error = %v, want a status error with StatusCode %d", errCall, status)
+						}
+						// if len(encodings) != 2 || encodings[0] != "zstd" || encodings[1] != "" {
+						// t.Fatalf("image encodings=%v, want [zstd plaintext]", encodings)
+						// }
+						if len(encodings) != 1 || encodings[0] != "zstd" {
+							t.Fatalf("image encodings=%v, want [zstd]", encodings)
+						}
+						return
+					}
+					if errCall != nil {
+						t.Fatal(errCall)
 					}
 					if !bytes.Contains(output, []byte("AA==")) {
 						t.Fatalf("missing image result: %s", output)
 					}
-					if direct {
-						if len(encodings) != 1 || encodings[0] != "" {
-							t.Fatalf("direct image encodings=%v, want one plaintext request", encodings)
-						}
-					} else if len(encodings) != 2 || encodings[0] != "zstd" || encodings[1] != "" {
-						t.Fatalf("image encodings=%v, want [zstd plaintext]", encodings)
+					// The direct row's check, now outside the former direct branch (the compressed row returns above):
+					// if direct {
+					// if len(encodings) != 1 || encodings[0] != "" {
+					// t.Fatalf("direct image encodings=%v, want one plaintext request", encodings)
+					// }
+					// } else if len(encodings) != 2 || encodings[0] != "zstd" || encodings[1] != "" {
+					if len(encodings) != 1 || encodings[0] != "" {
+						t.Fatalf("direct image encodings=%v, want one plaintext request", encodings)
 					}
 				})
 			}

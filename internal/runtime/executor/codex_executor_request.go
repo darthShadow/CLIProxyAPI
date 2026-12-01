@@ -211,18 +211,35 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 		return nil, nil, errMarker
 	}
 	wireBody := rawJSON
+	// if e.cfg != nil && e.cfg.Codex.UpstreamRequestCompression && auth != nil &&
+	// !codexAuthUsesAPIKey(auth) && !codexUseSIWCForRequest(ctx, auth, headers) &&
+	// len(rawJSON) >= e.cfg.Codex.RequestCompressionMinBytes() {
+	// Codex CLI sends every body zstd-compressed, so the fork has no size floor.
 	if e.cfg != nil && e.cfg.Codex.UpstreamRequestCompression && auth != nil &&
-		!codexAuthUsesAPIKey(auth) && !codexUseSIWCForRequest(ctx, auth, headers) &&
-		len(rawJSON) >= e.cfg.Codex.RequestCompressionMinBytes() {
+		!codexAuthUsesAPIKey(auth) && !codexUseSIWCForRequest(ctx, auth, headers) {
 		parsedURL, errParse := neturl.Parse(url)
 		if errParse == nil && strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") && strings.HasPrefix(parsedURL.Path, "/backend-api/codex/") {
-			encoder, errNewWriter := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+			// The frame matches Codex CLI's: level 3, no checksum, a 2 MiB window, and the
+			// streaming writer, whose header has no content-size field for a large body.
+			// One block encoder keeps memory flat; each request encodes one body.
+			// encoder, errNewWriter := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+			var compressed bytes.Buffer
+			encoder, errNewWriter := zstd.NewWriter(&compressed,
+				zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)),
+				zstd.WithEncoderCRC(false),
+				zstd.WithWindowSize(1<<21),
+				zstd.WithEncoderConcurrency(1))
 			if errNewWriter == nil {
-				compressed := encoder.EncodeAll(rawJSON, nil)
+				// compressed := encoder.EncodeAll(rawJSON, nil)
+				_, errWrite := encoder.Write(rawJSON)
 				if errClose := encoder.Close(); errClose != nil {
 					log.Errorf("codex executor: close request encoder error: %v", errClose)
-				} else if len(compressed) < len(rawJSON) {
-					wireBody = compressed
+				} else if errWrite != nil {
+					log.Errorf("codex executor: write request encoder error: %v", errWrite)
+					// } else if len(compressed) < len(rawJSON) {
+				} else {
+					// wireBody = compressed
+					wireBody = compressed.Bytes()
 				}
 			}
 		}
@@ -328,10 +345,13 @@ func decodeCodexUpstreamResponse(resp *http.Response) error {
 	return nil
 }
 
-// doCodexRequest retries a rejected zstd body once without rerunning payload rules.
+// // doCodexRequest retries a rejected zstd body once without rerunning payload rules.
+
+// doCodexRequest sends the request once. A rejected zstd body returns to the caller
+// as the upstream status; no plain resend follows.
 func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte, prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
 	alignCodexContentEncoding(req)
-	compressed := req.Header.Get("Content-Encoding") == "zstd"
+	// compressed := req.Header.Get("Content-Encoding") == "zstd"
 	resp, errDo := client.Do(req)
 	if errDo != nil {
 		return nil, errDo
@@ -342,30 +362,30 @@ func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte,
 	if errDecode := decodeCodexUpstreamResponse(resp); errDecode != nil {
 		return nil, errDecode
 	}
-	if !compressed || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
-		return resp, nil
-	}
-	if errClose := resp.Body.Close(); errClose != nil {
-		log.Errorf("codex executor: close rejected response body error: %v", errClose)
-	}
-	plainReq, errNewRequest := http.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), bytes.NewReader(upstreamBody))
-	if errNewRequest != nil {
-		return nil, errNewRequest
-	}
-	plainReq.Header = req.Header.Clone()
-	plainReq.Header.Del("Content-Encoding")
-	prepareHeaders(plainReq)
-	alignCodexContentEncoding(plainReq)
-	resp, errDo = client.Do(plainReq)
-	if errDo != nil {
-		return nil, errDo
-	}
-	if responseReady != nil {
-		responseReady(resp)
-	}
-	if errDecode := decodeCodexUpstreamResponse(resp); errDecode != nil {
-		return nil, errDecode
-	}
+	// if !compressed || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
+	// return resp, nil
+	// }
+	// if errClose := resp.Body.Close(); errClose != nil {
+	// log.Errorf("codex executor: close rejected response body error: %v", errClose)
+	// }
+	// plainReq, errNewRequest := http.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), bytes.NewReader(upstreamBody))
+	// if errNewRequest != nil {
+	// return nil, errNewRequest
+	// }
+	// plainReq.Header = req.Header.Clone()
+	// plainReq.Header.Del("Content-Encoding")
+	// prepareHeaders(plainReq)
+	// alignCodexContentEncoding(plainReq)
+	// resp, errDo = client.Do(plainReq)
+	// if errDo != nil {
+	// return nil, errDo
+	// }
+	// if responseReady != nil {
+	// responseReady(resp)
+	// }
+	// if errDecode := decodeCodexUpstreamResponse(resp); errDecode != nil {
+	// return nil, errDecode
+	// }
 	return resp, nil
 }
 
