@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -82,15 +83,18 @@ func shouldSanitizeClaudeMessagesForUpstream(baseModel string) bool {
 	return sigcompat.SignatureProviderFromModelName(baseModel) == sigcompat.SignatureProviderClaude
 }
 
-func sanitizeClaudeMessagesForClaudeUpstreamWithDebug(ctx context.Context, body []byte, baseModel string, preserveEmptyThinkingBlocks ...bool) []byte {
+// func sanitizeClaudeMessagesForClaudeUpstreamWithDebug(ctx context.Context, body []byte, baseModel string, preserveEmptyThinkingBlocks ...bool) []byte {
+func sanitizeClaudeMessagesForClaudeUpstreamWithDebug(ctx context.Context, body []byte, baseModel string, confirmedClaudeCode bool, preserveEmptyThinkingBlocks ...bool) []byte {
 	doc := ojson.NewDoc(body)
-	if !sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, preserveEmptyThinkingBlocks...) {
+	// if !sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, preserveEmptyThinkingBlocks...) {
+	if !sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, confirmedClaudeCode, preserveEmptyThinkingBlocks...) {
 		return body
 	}
 	return doc.Bytes()
 }
 
-func sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx context.Context, doc *ojson.Doc, baseModel string, preserveEmptyThinkingBlocks ...bool) bool {
+// func sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx context.Context, doc *ojson.Doc, baseModel string, preserveEmptyThinkingBlocks ...bool) bool {
+func sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx context.Context, doc *ojson.Doc, baseModel string, confirmedClaudeCode bool, preserveEmptyThinkingBlocks ...bool) bool {
 	if doc == nil {
 		return false
 	}
@@ -100,7 +104,8 @@ func sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx context.Context, do
 	changed := sigcompat.RestoreCodexCommentaryMarkersDoc(doc) > 0
 	preserveEmpty := len(preserveEmptyThinkingBlocks) > 0 && preserveEmptyThinkingBlocks[0]
 	if shouldSanitizeClaudeMessagesForUpstream(baseModel) || preserveEmpty {
-		report, sanitized := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, baseModel, preserveEmpty)
+		// report, sanitized := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, baseModel, preserveEmpty)
+		report, sanitized := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, baseModel, confirmedClaudeCode, preserveEmpty)
 		if sanitized {
 			changed = true
 		}
@@ -118,7 +123,9 @@ func sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx context.Context, do
 	return changed
 }
 
-func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel string, preserveEmpty bool) (sigcompat.SignatureSanitizeReport, bool) {
+// func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel string, preserveEmpty bool) (sigcompat.SignatureSanitizeReport, bool) {
+// A confirmed native Claude Code request keeps thinking blocks whose nonempty signature no provider claims, byte for byte.
+func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel string, confirmedClaudeCode bool, preserveEmpty bool) (sigcompat.SignatureSanitizeReport, bool) {
 	report := sigcompat.SignatureSanitizeReport{TargetProvider: sigcompat.SignatureProviderClaude}
 	if doc == nil {
 		return report, false
@@ -192,6 +199,10 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 				_ = doc.Delete(partPath + ".signature")
 				modified = true
 			default:
+				if confirmedClaudeCode && decision.DetectedProvider == sigcompat.SignatureProviderUnknown && strings.TrimSpace(rawSignature) != "" {
+					report.KeptUnrecognized++
+					continue
+				}
 				report.DroppedBlocks++
 				droppedParts = append(droppedParts, j)
 				modified = true
@@ -329,7 +340,7 @@ func sanitizeClaudeAdvisorToolModelsDoc(doc *ojson.Doc) bool {
 }
 
 func logClaudeSignatureSanitizeReport(ctx context.Context, baseModel string, report sigcompat.SignatureSanitizeReport) {
-	if report.DroppedBlocks == 0 && report.DroppedSignatures == 0 && report.ReplacedSignatures == 0 {
+	if report.DroppedBlocks == 0 && report.DroppedSignatures == 0 && report.ReplacedSignatures == 0 && report.KeptUnrecognized == 0 {
 		return
 	}
 
@@ -343,15 +354,21 @@ func logClaudeSignatureSanitizeReport(ctx context.Context, baseModel string, rep
 		"dropped_blocks":      report.DroppedBlocks,
 		"dropped_signatures":  report.DroppedSignatures,
 		"replaced_signatures": report.ReplacedSignatures,
+		"kept_unrecognized":   report.KeptUnrecognized,
 	}
+	firstReason := ""
 	if len(report.Decisions) > 0 {
 		decision := report.Decisions[0]
 		fields["first_block_kind"] = string(decision.BlockKind)
 		fields["first_detected_provider"] = string(decision.DetectedProvider)
 		fields["first_reason"] = decision.Reason
+		firstReason = decision.Reason
 	}
 
-	helps.LogWithRequestID(ctx).WithFields(fields).Debug("claude executor: sanitized signature history before upstream")
+	// Warn makes signature history changes visible at the default Info level. The counts
+	// and first reason go in the message because LogFormatter prints only listed fields.
+	// helps.LogWithRequestID(ctx).WithFields(fields).Debug("claude executor: sanitized signature history before upstream")
+	helps.LogWithRequestID(ctx).WithFields(fields).Warnf("claude executor: sanitized signature history before upstream (dropped_blocks=%d dropped_signatures=%d replaced_signatures=%d kept_unrecognized=%d first_reason=%q)", report.DroppedBlocks, report.DroppedSignatures, report.ReplacedSignatures, report.KeptUnrecognized, firstReason)
 }
 
 // Anthropic-compatible upstreams may reject or even crash when Claude models
@@ -403,6 +420,13 @@ func stripTranslatedDefaultMaxTokens(from sdktranslator.Format, originalPayload,
 		return originalTranslated
 	}
 	return stripped
+}
+
+// ConfirmsNativeClaudeCode reports whether the unmodified request is confirmed
+// native Claude Code, independently of the as-sent flag.
+func (e *ClaudeExecutor) ConfirmsNativeClaudeCode(ctx context.Context, headers http.Header, payload []byte) bool {
+	_, detection := detectIncomingClaudeCodeRequest(ctx, headers, payload, false, e.cfg)
+	return detection.Confirmed
 }
 
 func NewClaudeExecutor(cfg *config.Config) *ClaudeExecutor {
@@ -778,6 +802,27 @@ func (e *ClaudeExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Aut
 		ctx = req.Context()
 	}
 	httpReq := req.WithContext(ctx)
+	// A raw request that is not confirmed native Claude Code goes upstream as
+	// sent, on the as-sent client, after PrepareRequest sets the credential.
+	if e.cfg != nil && e.cfg.ClaudeCode.ForwardUnconfirmedAsSent {
+		var body []byte
+		if httpReq.Body != nil {
+			var errRead error
+			body, errRead = io.ReadAll(httpReq.Body)
+			_ = httpReq.Body.Close()
+			if errRead != nil {
+				return nil, fmt.Errorf("claude executor: read request body: %w", errRead)
+			}
+			httpReq.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		countTokens := httpReq.URL != nil && strings.Contains(httpReq.URL.Path, "count_tokens")
+		if _, rawDetection := detectIncomingClaudeCodeRequest(ctx, httpReq.Header, body, countTokens, e.cfg); !rawDetection.Confirmed {
+			if err := e.PrepareRequest(httpReq, auth); err != nil {
+				return nil, err
+			}
+			return helps.NewClaudeAsSentHTTPClient(ctx, e.cfg, auth).Do(httpReq)
+		}
+	}
 	if err := e.PrepareRequest(httpReq, auth); err != nil {
 		return nil, err
 	}

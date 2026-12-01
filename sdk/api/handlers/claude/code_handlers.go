@@ -9,7 +9,6 @@ package claude
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -73,7 +72,9 @@ func (h *ClaudeCodeAPIHandler) Models() []map[string]any {
 //   - c: The Gin context for the request.
 func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
 	// Extract raw JSON data from the incoming request, decoding any supported Content-Encoding.
-	rawJSON, err := handlers.ReadRequestBody(c)
+	// rawJSON, err := handlers.ReadRequestBody(c)
+	// Fork: the as-sent path forwards a compressed body as the client's bytes.
+	rawJSON, err := readClaudeRequestBody(c)
 	// If data retrieval fails, return a 400 Bad Request error.
 	if err != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(err, http.StatusBadRequest), handlers.ErrorResponse{
@@ -105,7 +106,9 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
 //   - c: The Gin context for the request.
 func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
 	// Extract raw JSON data from the incoming request, decoding any supported Content-Encoding.
-	rawJSON, err := handlers.ReadRequestBody(c)
+	// rawJSON, err := handlers.ReadRequestBody(c)
+	// Fork: the as-sent path forwards a compressed body as the client's bytes.
+	rawJSON, err := readClaudeRequestBody(c)
 	// If data retrieval fails, return a 400 Bad Request error.
 	if err != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(err, http.StatusBadRequest), handlers.ErrorResponse{
@@ -123,7 +126,8 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
 	c.Header("Content-Type", "application/json")
 
 	alt := h.GetAlt(c)
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	// cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, claudeRequestContext(c))
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
 
@@ -176,7 +180,8 @@ func (h *ClaudeCodeAPIHandler) ClaudeModels(c *gin.Context) {
 func (h *ClaudeCodeAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSON []byte) {
 	c.Header("Content-Type", "application/json")
 	alt := h.GetAlt(c)
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	// cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, claudeRequestContext(c))
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
@@ -240,7 +245,8 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 
 	// Create a cancellable context for the backend client request
 	// This allows proper cleanup and cancellation of ongoing requests
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	// cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, claudeRequestContext(c))
 
 	setSSEHeaders := func() {
 		c.Header("Content-Type", "text/event-stream")
@@ -530,8 +536,7 @@ func (h *ClaudeCodeAPIHandler) forwardClaudeStreamWithState(c *gin.Context, flus
 			}
 			state.ensureSSEEventBoundary(c.Writer)
 
-			errorBytes, _ := json.Marshal(h.toClaudeError(errMsg))
-			_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", errorBytes)
+			_, _ = c.Writer.Write(h.claudeStreamErrorFrame(errMsg))
 		},
 		CloseError: func() *interfaces.ErrorMessage {
 			state.FlushPendingLine()
@@ -550,6 +555,57 @@ func (h *ClaudeCodeAPIHandler) forwardClaudeStreamWithState(c *gin.Context, flus
 			}
 		},
 	})
+}
+
+// claudeStreamErrorFrame builds the SSE error frame written after a stream has
+// started. An upstream error object passes through unchanged inside the
+// Anthropic envelope: event "error", data {"type":"error","error":<object>}.
+func (h *ClaudeCodeAPIHandler) claudeStreamErrorFrame(errMsg *interfaces.ErrorMessage) []byte {
+	if upstream, ok := upstreamStreamErrorObject(errMsg); ok {
+		return []byte("event: error\ndata: {\"type\":\"error\",\"error\":" + upstream + "}\n\n")
+	}
+	errorBytes, _ := json.Marshal(h.toClaudeError(errMsg))
+	return []byte(fmt.Sprintf("event: error\ndata: %s\n\n", errorBytes))
+}
+
+// upstreamStreamErrorObject returns the upstream "error" object carried by an
+// in-stream failure, byte for byte. A ChatGPT context overflow and a Google
+// input-token overflow are excluded so they keep Anthropic's "prompt is too
+// long" text, which Claude Code reads to compact. An object that spans lines is
+// compacted, because one SSE data line cannot hold a line break.
+func upstreamStreamErrorObject(errMsg *interfaces.ErrorMessage) (string, bool) {
+	if errMsg == nil || errMsg.Error == nil {
+		return "", false
+	}
+	// A local model cooldown is not an upstream error object; it keeps the
+	// cooldown message with its reset time.
+	var cooldown interface{ IsModelCooldown() bool }
+	if errors.As(errMsg.Error, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
+		return "", false
+	}
+	text := strings.TrimSpace(errMsg.Error.Error())
+	if !ojson.Valid(text) {
+		return "", false
+	}
+	object := ojson.Get(text, "error")
+	if !object.IsObject() {
+		return "", false
+	}
+	if strings.TrimSpace(object.Get("code").String()) == "context_too_large" {
+		return "", false
+	}
+	if errMsg.StatusCode == http.StatusBadRequest && isGoogleInputTokenExceededMessage(strings.ToLower(object.Get("message").String())) {
+		return "", false
+	}
+	raw := object.Raw
+	if strings.ContainsAny(raw, "\r\n") {
+		var compacted bytes.Buffer
+		if errCompact := json.Compact(&compacted, []byte(raw)); errCompact != nil {
+			return "", false
+		}
+		raw = compacted.String()
+	}
+	return raw, true
 }
 
 type claudeErrorDetail struct {
@@ -676,6 +732,11 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 	if err != nil {
 		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
 	}
+	// A valid Anthropic error envelope from the upstream is
+	// written unchanged, so fields such as request_id reach the client.
+	if upstream, ok := anthropicErrorEnvelope(msg); ok {
+		body = upstream
+	}
 	appendClaudeAPIResponse(c, body)
 	if !c.Writer.Written() {
 		c.Writer.Header().Set("Content-Type", "application/json")
@@ -716,6 +777,16 @@ func claudeErrorDetailFromText(status int, errText string) (string, string) {
 					message = strings.TrimSpace(m)
 				} else if c, ok := e["code"].(string); ok && strings.TrimSpace(c) != "" {
 					message = strings.TrimSpace(c)
+				}
+				// A ChatGPT context overflow reads as Anthropic's own overflow
+				// prefix, which Claude Code handles; the upstream explanation stays
+				// after the prefix.
+				if c, ok := e["code"].(string); ok && strings.TrimSpace(c) == "context_too_large" {
+					if message == "" || message == strings.TrimSpace(c) {
+						message = "prompt is too long"
+					} else {
+						message = "prompt is too long: " + message
+					}
 				}
 			} else {
 				if t, ok := payload["type"].(string); ok && strings.TrimSpace(t) != "" && strings.TrimSpace(t) != "error" {

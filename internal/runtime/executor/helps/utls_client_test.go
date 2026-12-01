@@ -21,6 +21,7 @@ import (
 
 	tls "github.com/refraction-networking/utls"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"golang.org/x/net/proxy"
 )
 
 type utlsClientRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -285,6 +286,16 @@ func TestClaudeCodeTLSClientHelloSpecMatches220Capture(t *testing.T) {
 	}
 	if fixture.HTTPVersion != "HTTP/1.1" {
 		t.Fatalf("fixture HTTP version = %q, want HTTP/1.1", fixture.HTTPVersion)
+	}
+}
+
+func TestClaudeCodeTransportKeepsIdleConnections(t *testing.T) {
+	transport := newClaudeCodeRoundTripperForDialerAndRoots(proxy.Direct, nil)
+	if got := transport.MaxIdleConnsPerHost; got != 8 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 8", got)
+	}
+	if got := transport.IdleConnTimeout; got != 90*time.Second {
+		t.Errorf("IdleConnTimeout = %s, want 90s", got)
 	}
 }
 

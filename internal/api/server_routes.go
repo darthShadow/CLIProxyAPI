@@ -88,6 +88,7 @@ func (s *Server) setupRoutes() {
 		v1.POST("/tts", openaiHandlers.XAITTS)
 		v1.POST("/messages", claudeCodeHandlers.ClaudeMessages)
 		v1.POST("/messages/count_tokens", claudeCodeHandlers.ClaudeCountTokens)
+		v1.POST("/pinned/:login/v1/messages", handlers.PinLoginFromPath, claudeCodeHandlers.ClaudeMessages)
 		v1.GET("/responses", openaiResponsesHandlers.ResponsesWebsocket)
 		v1.POST("/responses", openaiResponsesHandlers.Responses)
 		v1.POST("/responses/compact", openaiResponsesHandlers.Compact)
@@ -96,9 +97,16 @@ func (s *Server) setupRoutes() {
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
 	}
 
-	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
-	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodTrace, http.MethodConnect} {
-		s.engine.Handle(method, "/v1/tunnel", s.handleWebsocketTunnel)
+	// Fork: /v1/tunnel stays unmounted unless the config sets tunnel.enabled.
+	// s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
+	// for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodTrace, http.MethodConnect} {
+	// 	s.engine.Handle(method, "/v1/tunnel", s.handleWebsocketTunnel)
+	// }
+	if s.cfg.Tunnel.Enabled {
+		s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodTrace, http.MethodConnect} {
+			s.engine.Handle(method, "/v1/tunnel", s.handleWebsocketTunnel)
+		}
 	}
 
 	realtimeAuth := realtimeAuthMiddleware(s.accessManager, s.codexLiveHandler)

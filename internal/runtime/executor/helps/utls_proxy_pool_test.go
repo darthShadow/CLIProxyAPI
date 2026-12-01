@@ -114,8 +114,12 @@ func TestUtlsAnthropicTransportPoolsPerCredential(t *testing.T) {
 	if plain("key-a") != plain("key-b") {
 		t.Fatal("unpooled credentials must keep sharing the cached Claude Code transport")
 	}
-	if plain("key-a").MaxIdleConnsPerHost >= 0 {
-		t.Fatalf("unpooled Claude Code transport MaxIdleConnsPerHost = %d, want < 0 to disable idle connection reuse", plain("key-a").MaxIdleConnsPerHost)
+	// U4 ruling (ITEMS gateway-adopt, sub-plan 01 point 7): the Claude Code transport keeps 8 idle connections per host.
+	// if plain("key-a").MaxIdleConnsPerHost >= 0 {
+	// t.Fatalf("unpooled Claude Code transport MaxIdleConnsPerHost = %d, want < 0 to disable idle connection reuse", plain("key-a").MaxIdleConnsPerHost)
+	// }
+	if got := plain("key-a").MaxIdleConnsPerHost; got != 8 {
+		t.Fatalf("unpooled Claude Code transport MaxIdleConnsPerHost = %d, want 8", got)
 	}
 }
 
@@ -209,11 +213,18 @@ func TestUtlsClaudeCodeDefaultDisablesConnectionReusePreservingExplicitPool(t *t
 	// while keeping the wire Connection: keep-alive header intact.
 	defaultTransport := newClaudeCodeRoundTripperForDialerAndRoots(dialer, roots)
 	reusedDefault := doTwoRequests(t, defaultTransport)
-	if got := newConns.Load(); got != 2 {
-		t.Fatalf("default transport connections = %d, want 2 (reused = %v)", got, reusedDefault)
+	// if got := newConns.Load(); got != 2 {
+	// t.Fatalf("default transport connections = %d, want 2 (reused = %v)", got, reusedDefault)
+	// }
+	// if len(reusedDefault) != 2 || reusedDefault[0] || reusedDefault[1] {
+	// t.Fatalf("default transport GotConn reused = %v, want [false false]", reusedDefault)
+	// }
+	// The fork keeps a pool of 8 idle connections, so the second request reuses the first connection.
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("default transport connections = %d, want 1 (reused = %v)", got, reusedDefault)
 	}
-	if len(reusedDefault) != 2 || reusedDefault[0] || reusedDefault[1] {
-		t.Fatalf("default transport GotConn reused = %v, want [false false]", reusedDefault)
+	if len(reusedDefault) != 2 || reusedDefault[0] || !reusedDefault[1] {
+		t.Fatalf("default transport GotConn reused = %v, want [false true]", reusedDefault)
 	}
 	headerMu.Lock()
 	gotHeaders := append([]string(nil), connHeader...)

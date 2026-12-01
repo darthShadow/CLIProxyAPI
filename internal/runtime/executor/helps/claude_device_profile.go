@@ -215,10 +215,17 @@ func shouldUpgradeClaudeDeviceProfile(candidate, current ClaudeDeviceProfile) bo
 // plausibleClaudeCLIVersion treats the baseline as a floor for patch releases.
 // Claude Code auto-updates in the background; allow newer patch versions in the
 // same major/minor line to preserve native passthrough and prompt caching.
+// func plausibleClaudeCLIVersion(candidate, baseline claudeCLIVersion) bool {
+// return candidate.major == baseline.major &&
+// candidate.minor == baseline.minor &&
+// candidate.patch >= baseline.patch
+// }
+
+// plausibleClaudeCLIVersion treats the baseline as a floor, compared as a full
+// semantic version: any version at or above it passes, so Claude Code's
+// background updates keep native passthrough and prompt caching.
 func plausibleClaudeCLIVersion(candidate, baseline claudeCLIVersion) bool {
-	return candidate.major == baseline.major &&
-		candidate.minor == baseline.minor &&
-		candidate.patch >= baseline.patch
+	return candidate.Compare(baseline) >= 0
 }
 
 func parseClaudeSemver(raw string) (claudeCLIVersion, bool) {
@@ -668,7 +675,7 @@ func ApplyClaudeLegacyDeviceHeaders(r *http.Request, ginHeaders http.Header, cfg
 	if r == nil {
 		return
 	}
-	allowNewer := len(keepNewerVersions) > 0 && keepNewerVersions[0]
+	// allowNewer := len(keepNewerVersions) > 0 && keepNewerVersions[0]
 	profile := defaultClaudeDeviceProfile(cfg)
 	miscEnsure := func(name, fallback string, valid func(string) bool) {
 		if current := strings.TrimSpace(r.Header.Get(name)); current != "" && (valid == nil || valid(current)) {
@@ -682,20 +689,24 @@ func ApplyClaudeLegacyDeviceHeaders(r *http.Request, ginHeaders http.Header, cfg
 	}
 
 	if confirmedClaudeCode {
-		validRuntime := func(value string) bool {
-			if !allowNewer && cfg != nil && strings.TrimSpace(cfg.ClaudeHeaderDefaults.RuntimeVersion) != "" {
-				return value == profile.RuntimeVersion
-			}
-			return plausibleClaudeRuntimeVersion(value, profile.RuntimeVersion)
-		}
-		validPackage := func(value string) bool {
-			if !allowNewer && cfg != nil && strings.TrimSpace(cfg.ClaudeHeaderDefaults.PackageVersion) != "" {
-				return value == profile.PackageVersion
-			}
-			return plausibleClaudePackageVersion(value, profile.PackageVersion)
-		}
-		miscEnsure("X-Stainless-Runtime-Version", profile.RuntimeVersion, validRuntime)
-		miscEnsure("X-Stainless-Package-Version", profile.PackageVersion, validPackage)
+		// A confirmed client keeps any pattern-valid Stainless version it sent,
+		// older or newer than the baseline.
+		// validRuntime := func(value string) bool {
+		// 	if !allowNewer && cfg != nil && strings.TrimSpace(cfg.ClaudeHeaderDefaults.RuntimeVersion) != "" {
+		// 		return value == profile.RuntimeVersion
+		// 	}
+		// 	return plausibleClaudeRuntimeVersion(value, profile.RuntimeVersion)
+		// }
+		// validPackage := func(value string) bool {
+		// 	if !allowNewer && cfg != nil && strings.TrimSpace(cfg.ClaudeHeaderDefaults.PackageVersion) != "" {
+		// 		return value == profile.PackageVersion
+		// 	}
+		// 	return plausibleClaudePackageVersion(value, profile.PackageVersion)
+		// }
+		// miscEnsure("X-Stainless-Runtime-Version", profile.RuntimeVersion, validRuntime)
+		// miscEnsure("X-Stainless-Package-Version", profile.PackageVersion, validPackage)
+		miscEnsure("X-Stainless-Runtime-Version", profile.RuntimeVersion, claudeRuntimeVersionPattern.MatchString)
+		miscEnsure("X-Stainless-Package-Version", profile.PackageVersion, claudePackageVersionPattern.MatchString)
 		miscEnsure("X-Stainless-Os", mapStainlessOS(), nil)
 		miscEnsure("X-Stainless-Arch", mapStainlessArch(), nil)
 		if clientUA := strings.TrimSpace(ginHeaders.Get("User-Agent")); plausibleClaudeCodeUserAgent(clientUA, cfg) {

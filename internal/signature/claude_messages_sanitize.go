@@ -114,6 +114,9 @@ type SignatureSanitizeReport struct {
 	DroppedSignatures  int
 	ReplacedSignatures int
 	Decisions          []SignatureCompatibilityDecision
+	// KeptUnrecognized counts thinking blocks a confirmed native Claude Code
+	// request keeps byte for byte because no provider claims their signature.
+	KeptUnrecognized int
 }
 
 // SanitizeClaudeMessagesSignaturesForModel removes or preserves Claude

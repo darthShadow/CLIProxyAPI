@@ -629,3 +629,106 @@ func TestUpdateTokenStoragePreservesAccountWhenRefreshOmitsIt(t *testing.T) {
 		t.Fatalf("organization = %q/%q, want preserved", storage.OrganizationUUID, storage.OrganizationName)
 	}
 }
+
+// N2: a 200 reply without an access token is an error, and the refresh is not
+// replayed.
+func TestRefreshTokens_RejectsResponseWithoutAccessToken(t *testing.T) {
+	resetClaudeRefreshState()
+	defer resetClaudeRefreshState()
+
+	var calls int32
+	auth := &ClaudeAuth{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				atomic.AddInt32(&calls, 1)
+				return jsonResponse(req, `{"refresh_token":"next-refresh-token","expires_in":3600}`), nil
+			}),
+		},
+	}
+
+	tokenData, err := auth.RefreshTokensWithRetry(context.Background(), "single-use-refresh-token", 3)
+	if err == nil || tokenData != nil {
+		t.Fatalf("RefreshTokensWithRetry() = %v, %v, want an error and no token data", tokenData, err)
+	}
+	if !strings.Contains(err.Error(), "access_token") {
+		t.Fatalf("error = %v, want it to name the missing access_token", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("calls = %d, want 1 (no replay, no profile fetch)", got)
+	}
+}
+
+// L1: the final error says how many attempts ran and whether the request could
+// have reached Anthropic.
+func TestRefreshTokensWithRetry_FinalErrorNamesAttemptsAndReach(t *testing.T) {
+	status := func(code int, body string) func(*http.Request) (*http.Response, error) {
+		return func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
+		}
+	}
+	for _, test := range []struct {
+		name      string
+		blocked   bool
+		transport func(*http.Request) (*http.Response, error)
+		wantCalls int32
+		want      string
+	}{
+		{
+			name:      "transport error without the tls marker",
+			transport: func(*http.Request) (*http.Response, error) { return nil, errors.New("connection reset by peer") },
+			wantCalls: 1,
+			want:      "token refresh failed after 1 attempt; not retried because the request may have reached Anthropic and spent the refresh token: ",
+		},
+		{
+			name: "transport error from the dial",
+			transport: func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("claude oauth tls: dial upstream: connection refused")
+			},
+			wantCalls: 1,
+			want:      "token refresh failed after 1 attempt; the request did not reach Anthropic: ",
+		},
+		{
+			name:      "invalid_grant",
+			transport: status(http.StatusBadRequest, `{"error":"invalid_grant"}`),
+			wantCalls: 1,
+			want:      "token refresh failed after 1 attempt(s): ",
+		},
+		{
+			name:      "blocked until",
+			blocked:   true,
+			transport: func(*http.Request) (*http.Response, error) { return nil, errors.New("must not be called") },
+			wantCalls: 0,
+			want:      "token refresh failed after 1 attempt(s): ",
+		},
+		{
+			name:      "three 503 replies",
+			transport: status(http.StatusServiceUnavailable, `{"error":"overloaded"}`),
+			wantCalls: 3,
+			want:      "token refresh failed after 3 attempt(s): ",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resetClaudeRefreshState()
+			defer resetClaudeRefreshState()
+			if test.blocked {
+				setClaudeRefreshBlockedUntil("refresh-token-l1", time.Now().Add(time.Hour))
+			}
+			var calls int32
+			auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				atomic.AddInt32(&calls, 1)
+				return test.transport(req)
+			})}}
+			_, err := auth.RefreshTokensWithRetry(context.Background(), "refresh-token-l1", 3)
+			if err == nil || !strings.HasPrefix(err.Error(), test.want) {
+				t.Fatalf("error = %v, want prefix %q", err, test.want)
+			}
+			if got := atomic.LoadInt32(&calls); got != test.wantCalls {
+				t.Fatalf("transport calls = %d, want %d", got, test.wantCalls)
+			}
+			var inner interface{ Unwrap() error }
+			if !errors.As(err, &inner) {
+				t.Fatalf("error %T does not wrap its cause (%%w)", err)
+			}
+		})
+	}
+}

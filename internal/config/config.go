@@ -10,6 +10,13 @@ package config
 // effective value via EffectiveResponseCompression.
 type ServerResponseCompression = ResponseCompressionConfig
 
+// TunnelConfig is the fork's switch for upstream's /v1/tunnel WebSocket routes.
+// The routes mount only when Enabled is true; a change needs a restart.
+type TunnelConfig struct {
+	// Enabled mounts the /v1/tunnel routes. The default (false) leaves them unmounted.
+	Enabled bool `yaml:"enabled" json:"enabled"`
+}
+
 // Config represents the application's configuration, loaded from a YAML file.
 type Config struct {
 	// ServerResponseCompression is the JSON-visible mirror of the downstream
@@ -75,6 +82,9 @@ type Config struct {
 
 	// Discovery configures local network mDNS / DNS-SD service advertising.
 	Discovery DiscoveryConfig `yaml:"discovery" json:"discovery"`
+
+	// Tunnel gates the /v1/tunnel routes (fork addition, off by default).
+	Tunnel TunnelConfig `yaml:"tunnel" json:"tunnel"`
 
 	// KVStore configures the local bbolt key-value store.
 	KVStore KVStoreConfig `yaml:"kv-store" json:"kv-store"`
