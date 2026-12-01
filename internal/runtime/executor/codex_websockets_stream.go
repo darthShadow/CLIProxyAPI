@@ -39,25 +39,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
 	}
 	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
-		executionSessionID := executionSessionIDFromOptions(opts)
-		var sess *codexWebsocketSession
-		if executionSessionID != "" {
-			sess = e.getOrCreateSession(executionSessionID)
-			if sess != nil {
-				sess.reqMu.Lock()
-				defer sess.reqMu.Unlock()
-			}
-		}
-		res, errCompact := e.CodexExecutor.executeCodexResponsesCompactionStream(ctx, auth, req, opts)
-		if errCompact == nil && sess != nil {
-			sess.connMu.Lock()
-			existingConn := sess.conn
-			sess.connMu.Unlock()
-			if existingConn != nil {
-				e.invalidateUpstreamConnWithoutDisconnectNotify(sess, existingConn, "local_compaction", nil)
-			}
-		}
-		return res, errCompact
+		return nil, compactionSummaryNotSupportedError()
 	}
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)

@@ -6220,13 +6220,17 @@ func TestHomeV8ClaudeCloakCredentialOptions(t *testing.T) {
 	}
 
 	// 4. Explicit mode="always" in credential_options.cloak overrides DisableClaudeCloakMode=true.
+	// Fork: disable-claude-cloak-mode is final; an explicit mode="always" does not cloak.
 	explicitAlwaysAuth := &cliproxyauth.Auth{
 		Provider:   "claude",
 		Attributes: map[string]string{"api_key": "sk-ant-explicit-always", "auth_kind": cliproxyauth.AuthKindAPIKey},
 		Metadata:   map[string]any{"credential_options": map[string]any{"cloak": map[string]any{"mode": "always"}}},
 	}
-	if _, didExplicit, errExplicit := applyCloaking(context.Background(), cfgDisabled, explicitAlwaysAuth, payload, "sk-ant-explicit-always", false, false); errExplicit != nil || !didExplicit {
-		t.Fatalf("explicit mode=always failed to override DisableClaudeCloakMode=true: didCloak=%v, err=%v", didExplicit, errExplicit)
+	// if _, didExplicit, errExplicit := applyCloaking(context.Background(), cfgDisabled, explicitAlwaysAuth, payload, "sk-ant-explicit-always", false, false); errExplicit != nil || !didExplicit {
+	// 	t.Fatalf("explicit mode=always failed to override DisableClaudeCloakMode=true: didCloak=%v, err=%v", didExplicit, errExplicit)
+	// }
+	if _, didExplicit, errExplicit := applyCloaking(context.Background(), cfgDisabled, explicitAlwaysAuth, payload, "sk-ant-explicit-always", false, false); errExplicit != nil || didExplicit {
+		t.Fatalf("explicit mode=always overrode DisableClaudeCloakMode=true: didCloak=%v, err=%v", didExplicit, errExplicit)
 	}
 
 	// 5. Standalone mode (Home.Enabled == false) ignores Home-only credential_options.cloak,

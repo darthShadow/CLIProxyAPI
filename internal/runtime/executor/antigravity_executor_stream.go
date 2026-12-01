@@ -33,7 +33,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		}
 	}
 	if helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
-		return e.executeCompactionStream(ctx, auth, req, opts)
+		return nil, compactionSummaryNotSupportedError()
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -1314,56 +1314,4 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}(httpResp, attemptCount)
 	finalHeaders := <-headersReady
 	return &cliproxyexecutor.StreamResult{Headers: finalHeaders, Chunks: out}, nil
-}
-
-func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
-	payload := helps.ResponsesCompactionSourcePayload(req, opts)
-	summaryPayload := helps.PrepareAntigravityPublicCompactionSummaryPayload(payload, baseModel)
-
-	summaryReq := cliproxyexecutor.Request{
-		Model:    req.Model,
-		Payload:  summaryPayload,
-		Metadata: req.Metadata,
-	}
-	summaryOpts := opts
-	summaryOpts.Alt = ""
-	summaryOpts.Stream = false
-	summaryOpts.OriginalRequest = nil
-	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
-	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
-
-	summaryResp, errSummary := e.Execute(withAntigravityPublicCompaction(ctx, replaySessionKey), auth, summaryReq, summaryOpts)
-	if errSummary != nil {
-		return nil, errSummary
-	}
-	if errTools := validateAntigravityCompactionSummaryOutput(summaryResp.Payload); errTools != nil {
-		return nil, errTools
-	}
-
-	compactionResp, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
-	if errBuild != nil {
-		return nil, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
-	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, compactionResp)
-	if errChunks != nil {
-		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
-	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-
-	return &cliproxyexecutor.StreamResult{
-		Headers: headers,
-		Chunks:  out,
-	}, nil
 }

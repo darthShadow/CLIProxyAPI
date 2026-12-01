@@ -716,7 +716,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			entry["tos_appeal_url_text"] = strings.TrimSpace(appealText)
 		}
 	}
-	// Declarative quota_probe is only executed by the v0 quota/fetch route.
+	// quota_probe metadata is listed for display and never executed.
 	if !quota.v8 && auth.Metadata != nil {
 		if probe, okProbe := auth.Metadata["quota_probe"]; okProbe && probe != nil {
 			entry["supports_quota"] = true

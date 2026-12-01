@@ -31,7 +31,7 @@ func (s *Server) registerManagementV8Routes() {
 
 	v8.GET("/server/server-id", s.mgmt.GetServerID)
 	v8.GET("/server/latest-version", s.mgmt.GetLatestVersion)
-	v8.POST("/requests/api-call", s.mgmt.APICall)
+	v8.POST("/requests/api-call", s.mgmt.APICallUsageOnly)
 	v8.POST("/routing/cooldown/reset", s.mgmt.ResetQuota)
 	mgmtV8 := s.mgmtV8
 	if mgmtV8 == nil {
@@ -64,7 +64,6 @@ func (s *Server) registerManagementV8Routes() {
 	v8.PATCH("/credentials/status", s.mgmt.PatchAuthFileStatus)
 	v8.PATCH("/credentials/fields", s.mgmt.PatchAuthFileFields)
 	v8.POST("/credentials/refresh", s.mgmt.RefreshAuthFiles)
-	v8.POST("/credentials/verify", s.mgmt.VerifyAuthFileV8)
 	v8.POST("/oauth/import", s.mgmt.ImportOAuthV8)
 	v8.GET("/oauth/auth-url", s.mgmt.StartOAuthV8)
 	v8.POST("/oauth/auth-url", s.mgmt.StartOAuthV8)

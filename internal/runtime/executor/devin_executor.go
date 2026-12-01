@@ -241,7 +241,7 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
-		return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
+		return cliproxyexecutor.Response{}, compactionSummaryNotSupportedError()
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -368,7 +368,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
-		return e.executeDevinResponsesCompactionStream(ctx, auth, req, opts)
+		return nil, compactionSummaryNotSupportedError()
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
 

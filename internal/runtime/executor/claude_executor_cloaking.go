@@ -2722,6 +2722,11 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 			settings.systemPromptPrefixFile = strings.TrimSpace(cloakCfg.SystemPromptPrefixFile)
 		}
 	}
+	// Fork: disable-claude-cloak-mode is final. No credential or per-key mode
+	// turns the cloak back on: the proxy disguises no request as Claude Code.
+	if cfg != nil && cfg.DisableClaudeCloakMode {
+		cloakMode = "never"
+	}
 	settings.entrypoint = resolveConfiguredClaudeCloakEntrypoint(settings.entrypoint)
 
 	fp := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)

@@ -123,7 +123,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 				return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
 			}
 			if helps.HasResponsesCompactionTriggerRequest(req, opts) {
-				return e.executeOpenAICompatResponsesCompaction(ctx, auth, req, opts, baseURL, apiKey, compat)
+				return cliproxyexecutor.Response{}, compactionSummaryNotSupportedError()
 			}
 		}
 	}
@@ -373,7 +373,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
 		}
 		if helps.HasResponsesCompactionTriggerRequest(req, opts) {
-			return e.executeOpenAICompatResponsesCompactionStream(ctx, auth, req, opts, baseURL, apiKey, compat)
+			return nil, compactionSummaryNotSupportedError()
 		}
 	}
 
@@ -866,57 +866,6 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
-func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseURL, apiKey string, compat *config.OpenAICompatibility) (cliproxyexecutor.Response, error) {
-	var resp cliproxyexecutor.Response
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel)
-	summaryReq := req
-	summaryReq.Payload = summaryPayload
-	summaryOpts := opts
-	summaryOpts.Alt = ""
-	summaryOpts.Stream = false
-	summaryOpts.OriginalRequest = nil
-	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
-	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
-
-	summaryResp, errSummary := e.executeWithCredentials(ctx, auth, summaryReq, summaryOpts, baseURL, apiKey, compat)
-	if errSummary != nil {
-		return resp, errSummary
-	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
-	if errBuild != nil {
-		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
-	}
-	return cliproxyexecutor.Response{
-		Payload: respPayload,
-		Headers: summaryResp.Headers,
-	}, nil
-}
-
-func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseURL, apiKey string, compat *config.OpenAICompatibility) (*cliproxyexecutor.StreamResult, error) {
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryResp, errSummary := e.executeOpenAICompatResponsesCompaction(ctx, auth, req, opts, baseURL, apiKey, compat)
-	if errSummary != nil {
-		return nil, errSummary
-	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
-	if errChunks != nil {
-		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
-	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
-}
-
 func (e *OpenAICompatExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" {
 		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
@@ -1380,6 +1329,20 @@ func openAICompatStreamDataError(payload []byte, eventName string) (statusErr, b
 		status = http.StatusBadGateway
 	}
 	return statusErr{code: status, msg: string(payload)}, true
+}
+
+// compactionSummaryNotSupportedError is the 501 every executor returns for a
+// compaction trigger. The proxy writes no summary: that would be a model
+// request of its own. The refusal is request-scoped, as in
+// codex_executor_terminal.go, so the conductor puts no login or model into
+// cooldown for it.
+type compactionRefusalError struct{ statusErr }
+
+func (e compactionRefusalError) Unwrap() error       { return e.statusErr }
+func (compactionRefusalError) IsRequestScoped() bool { return true }
+
+func compactionSummaryNotSupportedError() compactionRefusalError {
+	return compactionRefusalError{statusErr{code: http.StatusNotImplemented, msg: "compaction summary not supported"}}
 }
 
 type statusErr struct {

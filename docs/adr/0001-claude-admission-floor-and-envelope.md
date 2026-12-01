@@ -2,7 +2,7 @@
 
 Status: accepted
 Date: 2026-11-11
-Amended: 2026-11-13
+Amended: 2026-11-13, 2026-12-01
 
 The proxy sends native Claude Code requests on its Claude Code path. It used
 to treat exactly one Claude Code version as native, plus helper requests whose
@@ -27,3 +27,4 @@ Rejected: identity after a billing block on the envelope -- newly native billing
 Rejected: a TLS ClientHello upgrade test -- the proxy sends its own compiled hello, and no consumer of a capture exists.
 Rejected: a local refusal of unconfirmed clients -- it refused the security-guidance plugin's review and T3 Code's WebFetch helper.
 Rejected: an as-sent path with no switch -- the owner keeps upstream's path as the default.
+Rejected: forwarding confirmed Claude Code as sent, with only the credential and the OAuth beta -- the owner keeps the per-login identity (2026-11-30).

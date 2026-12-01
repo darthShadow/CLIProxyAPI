@@ -1639,6 +1639,7 @@ func applyClaudeHeadersWithNativeProfile(
 	if confirmedClaudeCode {
 		for _, hdr := range []string{
 			"X-Claude-Code-Request-Class",
+			"X-Claude-1p-Request-Class",
 			"X-Claude-Code-Agent-Type",
 			"X-Claude-Code-Prev-Tool-Durations",
 			"X-Claude-Code-Compaction",

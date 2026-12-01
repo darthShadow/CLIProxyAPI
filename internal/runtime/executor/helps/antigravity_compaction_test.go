@@ -1,7 +1,6 @@
 package helps
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 
@@ -63,100 +62,6 @@ func TestAntigravityCompactionPersistentSecretAcrossAccountSwitch(t *testing.T) 
 	}
 }
 
-func TestPrepareAntigravityCompactionSummaryPayload(t *testing.T) {
-	payload := []byte(`{
-		"model": "gemini-3.7-flash",
-		"stream": true,
-		"tools": [{"type": "function", "name": "bash"}],
-		"tool_choice": "auto",
-		"previous_response_id": "resp-old",
-		"text": {
-			"format": {
-				"type": "json_schema",
-				"name": "strict_bool",
-				"strict": true,
-				"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false}
-			}
-		},
-		"input": [
-			{"type": "additional_tools", "tools": [{"type": "function", "name": "exec_command"}]},
-			{"type": "configuration_update", "instructions": "Be brief"},
-			{"type": "message", "role": "user", "content": "hi"},
-			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
-			{"type": "compaction_trigger"}
-		]
-	}`)
-
-	prepared := PrepareAntigravityCompactionSummaryPayload(payload, "gemini-3.7-flash")
-
-	if !json.Valid(prepared) {
-		t.Fatalf("prepared payload is not valid JSON: %s", string(prepared))
-	}
-	if ojson.GetBytes(prepared, "stream").Bool() {
-		t.Fatal("expected stream to be false")
-	}
-	if ojson.GetBytes(prepared, "tools").Exists() {
-		t.Fatal("expected tools to be removed")
-	}
-	if ojson.GetBytes(prepared, "tool_choice").Exists() {
-		t.Fatal("expected tool_choice to be removed")
-	}
-	if ojson.GetBytes(prepared, "previous_response_id").Exists() {
-		t.Fatal("expected previous_response_id to be removed")
-	}
-	if ojson.GetBytes(prepared, "text").Exists() {
-		t.Fatal("expected text format constraints to be removed")
-	}
-
-	input := ojson.GetBytes(prepared, "input").Array()
-	if len(input) != 3 {
-		t.Fatalf("expected 3 items in input, got %d", len(input))
-	}
-
-	for _, item := range input {
-		if item.Get("type").String() == "compaction_trigger" {
-			t.Fatal("compaction_trigger must be removed from summary payload")
-		}
-		if item.Get("type").String() == "additional_tools" {
-			t.Fatal("additional_tools must be removed from summary payload")
-		}
-		if item.Get("type").String() == "configuration_update" {
-			t.Fatal("configuration_update must be removed from summary payload")
-		}
-	}
-
-	lastItem := input[len(input)-1]
-	if lastItem.Get("role").String() != "user" {
-		t.Fatalf("expected last turn to be role 'user', got %s", lastItem.Get("role").String())
-	}
-}
-
-func TestPrepareAntigravityCompactionSummaryPayload_StringInputWithControlChars(t *testing.T) {
-	rawJSON := `{"model":"gemini-3.7-flash","input":"before\u001b[31mafter\nnewline and \"quotes\""}`
-	if !json.Valid([]byte(rawJSON)) {
-		t.Fatal("test rawJSON must be valid JSON")
-	}
-
-	prepared := PrepareAntigravityCompactionSummaryPayload([]byte(rawJSON), "gemini-3.7-flash")
-	if !json.Valid(prepared) {
-		t.Fatalf("prepared output with control chars must be valid JSON, got: %s", string(prepared))
-	}
-
-	input := ojson.GetBytes(prepared, "input").Array()
-	if len(input) != 2 {
-		t.Fatalf("expected 2 items in input for string input, got %d", len(input))
-	}
-
-	gotText := input[0].Get("content.0.text").String()
-	wantText := "before\x1b[31mafter\nnewline and \"quotes\""
-	if gotText != wantText {
-		t.Fatalf("string input was truncated or corrupted: got %q, want %q", gotText, wantText)
-	}
-	if input[1].Get("role").String() != "user" {
-		t.Fatalf("expected second item to be user summary prompt, got %s", input[1].Get("role").String())
-	}
-}
-
 func TestExpandAntigravityCompactionCapsules(t *testing.T) {
 	originalSummary := "Previous work done with \x1b[32mcontrol chars\x1b[0m and quotes: \"test\""
 	capsule, errSeal := SealAntigravityCompaction(originalSummary, "gemini-3.7-flash")
@@ -211,106 +116,11 @@ func TestExpandAntigravityCompactionCapsules(t *testing.T) {
 	}
 }
 
-func TestExtractAntigravitySummaryText_ReasoningBeforeMessage(t *testing.T) {
-	// Responses format where output.0 is reasoning and output.1 is the actual message
-	resp := []byte(`{
-		"output": [
-			{
-				"type": "reasoning",
-				"summary": [{"type": "summary_text", "text": "thinking..."}]
-			},
-			{
-				"type": "message",
-				"role": "assistant",
-				"content": [
-					{"type": "output_text", "text": "This is the actual summary text."}
-				]
-			}
-		]
-	}`)
-
-	text, err := ExtractAntigravitySummaryText(resp)
-	if err != nil {
-		t.Fatalf("ExtractAntigravitySummaryText failed: %v", err)
+func TestExpandResponsesCompactionCapsules(t *testing.T) {
+	capsule, errSeal := SealAntigravityCompaction("Summary with text part.", "kimi-k3")
+	if errSeal != nil {
+		t.Fatalf("SealAntigravityCompaction failed: %v", errSeal)
 	}
-	if text != "This is the actual summary text." {
-		t.Fatalf("expected actual summary text, got %q", text)
-	}
-
-	// Empty output must return an error rather than placeholder
-	emptyResp := []byte(`{"output": [{"type": "reasoning"}]}`)
-	_, errEmpty := ExtractAntigravitySummaryText(emptyResp)
-	if errEmpty == nil {
-		t.Fatal("expected error when no summary text exists, got nil")
-	}
-}
-
-func TestBuildAntigravityCompactionResponseAndChunks_ValidJSON(t *testing.T) {
-	respJSON := BuildAntigravityCompactionResponse("gemini-3.7-flash", "cpa-ag-compact-v1:abc", 10, 20, 30)
-	if !json.Valid(respJSON) {
-		t.Fatalf("BuildAntigravityCompactionResponse produced invalid JSON: %s", string(respJSON))
-	}
-
-	chunks := BuildAntigravityCompactionStreamChunks("gemini-3.7-flash", "cpa-ag-compact-v1:abc", 10, 20, 30)
-	if len(chunks) != 5 {
-		t.Fatalf("expected 5 SSE frames, got %d", len(chunks))
-	}
-	for i, chunk := range chunks {
-		lines := strings.Split(string(chunk), "\n")
-		var dataLine string
-		for _, line := range lines {
-			if strings.HasPrefix(line, "data: ") {
-				dataLine = strings.TrimPrefix(line, "data: ")
-				break
-			}
-		}
-		if dataLine == "" || !json.Valid([]byte(dataLine)) {
-			t.Fatalf("chunk[%d] data payload is not valid JSON: %q", i, dataLine)
-		}
-	}
-}
-
-func TestExpandResponsesCompactionCapsulesAndBuildFromSummary(t *testing.T) {
-	summaryPayload := []byte(`{
-		"id": "resp_sum",
-		"object": "response",
-		"status": "completed",
-		"output": [
-			{
-				"type": "message",
-				"role": "assistant",
-				"content": [{"type": "text", "text": "Summary with text part."}]
-			}
-		],
-		"usage": {
-			"input_tokens": 20,
-			"output_tokens": 8,
-			"total_tokens": 28,
-			"input_tokens_details": {"cached_tokens": 5},
-			"output_tokens_details": {"reasoning_tokens": 2}
-		}
-	}`)
-
-	compactionResp, errBuild := BuildResponsesCompactionResponseFromSummary("kimi-k3", summaryPayload)
-	if errBuild != nil {
-		t.Fatalf("BuildResponsesCompactionResponseFromSummary failed: %v", errBuild)
-	}
-	if got := ojson.GetBytes(compactionResp, "usage.input_tokens_details.cached_tokens").Int(); got != 5 {
-		t.Fatalf("cached_tokens = %d, want 5", got)
-	}
-	if got := ojson.GetBytes(compactionResp, "usage.output_tokens_details.reasoning_tokens").Int(); got != 2 {
-		t.Fatalf("reasoning_tokens = %d, want 2", got)
-	}
-
-	chunks, errChunks := BuildResponsesCompactionStreamChunksFromResponse("kimi-k3", compactionResp)
-	if errChunks != nil {
-		t.Fatalf("BuildResponsesCompactionStreamChunksFromResponse failed: %v", errChunks)
-	}
-	if len(chunks) != 5 {
-		t.Fatalf("len(chunks) = %d, want 5", len(chunks))
-	}
-
-	capsule := ojson.GetBytes(compactionResp, "output.0.encrypted_content").String()
 	rawReq := []byte(`{"input":[{"type":"compaction","encrypted_content":"foreign"},{"type":"compaction","encrypted_content":"` + capsule + `"},{"type":"compaction_trigger"}]}`)
 	req := cliproxyexecutor.Request{Payload: rawReq}
 	opts := cliproxyexecutor.Options{OriginalRequest: rawReq}
@@ -323,23 +133,6 @@ func TestExpandResponsesCompactionCapsulesAndBuildFromSummary(t *testing.T) {
 	items := ojson.GetBytes(req.Payload, "input").Array()
 	if len(items) != 2 || items[0].Get("role").String() != "developer" || !strings.Contains(items[0].Get("content.0.text").String(), "Summary with text part.") {
 		t.Fatalf("unexpected expanded input: %s", req.Payload)
-	}
-
-	incompletePayload := []byte(`{
-		"id": "resp_inc",
-		"object": "response",
-		"status": "incomplete",
-		"incomplete_details": {"reason": "max_output_tokens"},
-		"output": [
-			{
-				"type": "message",
-				"role": "assistant",
-				"content": [{"type": "output_text", "text": "Truncated summary"}]
-			}
-		]
-	}`)
-	if _, errInc := BuildResponsesCompactionResponseFromSummary("kimi-k3", incompletePayload); errInc == nil {
-		t.Fatal("expected error for incomplete summary response, got nil")
 	}
 }
 
@@ -375,6 +168,9 @@ func TestExpandRecognizedResponsesCompactionCapsules_PreservesForeign(t *testing
 	}
 }
 
+// Fork: the proxy builds no compaction summary or its response frames, so this
+// upstream test of their IDs does not apply.
+/*
 func TestAntigravityCompactionIDsAreDistinctAndStableWithinStream(t *testing.T) {
 	seen := make(map[string]bool)
 	check := func(id string) {
@@ -399,3 +195,4 @@ func TestAntigravityCompactionIDsAreDistinctAndStableWithinStream(t *testing.T) 
 		}
 	}
 }
+*/

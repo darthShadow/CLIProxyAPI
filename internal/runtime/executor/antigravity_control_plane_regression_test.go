@@ -12,8 +12,6 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
-	agresponses "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/openai/responses"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -134,6 +132,9 @@ func TestAntigravityProjectDenialIsNot429Quota(t *testing.T) {
 	}
 }
 
+// Fork: the proxy builds no compaction summary, so this upstream test of the
+// summary payload's wire declarations does not apply.
+/*
 func TestAntigravityCompactionWirePreservesOnlyInertDeclarations(t *testing.T) {
 	const model = "gemini-2.5-flash"
 	source := []byte(`{"tools":[{"type":"function","name":"top"}],"tool_choice":"required","additional_tools":[{"type":"function","name":"extra"}],"input":[{"type":"additional_tools","tools":[{"type":"function","name":"inline"}]},{"type":"reasoning","encrypted_content":"private-test-reasoning"},{"type":"message","role":"user","content":"hello"}]}`)
@@ -194,6 +195,7 @@ func TestAntigravityCompactionWirePreservesOnlyInertDeclarations(t *testing.T) {
 		})
 	}
 }
+*/
 
 func TestAntigravityCompactionFinalToolValidation(t *testing.T) {
 	ctx := context.WithValue(t.Context(), antigravityPublicCompactionKey{}, true)
@@ -232,7 +234,9 @@ func TestAntigravityCompactionFinalToolValidation(t *testing.T) {
 			}
 		})
 	}
-	if err := validateAntigravityCompactionSummaryOutput([]byte(`{"output":[{"type":"function_call","name":"lookup"}]}`)); err == nil {
-		t.Fatal("unexpected tool invocation was accepted as summary output")
-	}
+	// Fork: the proxy builds no compaction summary, so this upstream check of
+	// the summary output does not apply.
+	// if err := validateAntigravityCompactionSummaryOutput([]byte(`{"output":[{"type":"function_call","name":"lookup"}]}`)); err == nil {
+	// 	t.Fatal("unexpected tool invocation was accepted as summary output")
+	// }
 }

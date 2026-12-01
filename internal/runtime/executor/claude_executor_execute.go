@@ -23,7 +23,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
 	}
 	if claudeResponsesCompactionRequested(req, opts) {
-		return e.executeClaudeCompaction(ctx, auth, req, opts)
+		return resp, compactionSummaryNotSupportedError()
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	upstreamModel := e.upstreamModel(baseModel)
@@ -262,9 +262,6 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 	}
 	stripDefaultKimiClaudeCodeAttributionDoc(auth, url, fp.ProfileClaudeCodeCLI, doc)
-	if claudeCompactionSummaryFromContext(ctx) {
-		finalizeClaudeCompactionSummaryBodyDoc(doc)
-	}
 	// A confirmed client keeps its own thinking field.
 	// applyClaudePreservedThinkingBindingDoc(doc)
 	if !confirmedClaudeCode {
