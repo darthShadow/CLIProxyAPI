@@ -65,7 +65,48 @@ var (
 	antigravityUpdaterCancel        context.CancelFunc
 	antigravityVersionRefreshed     chan struct{}
 	antigravityVersionTrigger       <-chan struct{}
+	antigravityArmedCtx             context.Context
+	antigravityArmedProxyProvider   func() string
 )
+
+// ArmAntigravityVersionUpdater records the context for the first version read without fetching.
+// The updater it starts uses the inherited process environment proxy settings.
+// A nil context uses context.Background.
+func ArmAntigravityVersionUpdater(ctx context.Context) {
+	armAntigravityVersionUpdater(ctx, nil)
+}
+
+// ArmAntigravityVersionUpdaterWithProxyProvider records the service context and proxy provider for the
+// first version read without fetching; each fetch then resolves the proxy through proxyProvider.
+// Arming while an updater is active starts no other goroutine.
+// A nil context uses context.Background.
+func ArmAntigravityVersionUpdaterWithProxyProvider(ctx context.Context, proxyProvider func() string) {
+	armAntigravityVersionUpdater(ctx, proxyProvider)
+}
+
+func armAntigravityVersionUpdater(ctx context.Context, proxyProvider func() string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	antigravityVersionMu.Lock()
+	defer antigravityVersionMu.Unlock()
+	antigravityArmedCtx = ctx
+	antigravityArmedProxyProvider = proxyProvider
+}
+
+// startArmedAntigravityVersionUpdater starts the armed updater on a version read when none is active.
+// It never waits for a fetch.
+func startArmedAntigravityVersionUpdater() {
+	antigravityVersionMu.RLock()
+	armedCtx := antigravityArmedCtx
+	proxyProvider := antigravityArmedProxyProvider
+	active := antigravityUpdaterCtx != nil && antigravityUpdaterCtx.Err() == nil
+	antigravityVersionMu.RUnlock()
+	if armedCtx == nil || armedCtx.Err() != nil || active {
+		return
+	}
+	startAntigravityVersionUpdater(armedCtx, "", proxyProvider, false)
+}
 
 // StartAntigravityVersionUpdater starts a background goroutine that periodically refreshes the cached antigravity version
 // using the inherited process environment proxy settings. If an updater is already active, this call is a no-op so it
@@ -191,8 +232,10 @@ func clampAntigravityVersionFloor(version string) string {
 }
 
 // AntigravityLatestVersion returns the cached antigravity version refreshed by StartAntigravityVersionUpdater.
+// Its first read after arming starts the background updater without waiting for a fetch.
 // It falls back to antigravityFallbackVersion if the cache is empty or stale, and never returns below the minimum floor.
 func AntigravityLatestVersion() string {
+	startArmedAntigravityVersionUpdater()
 	antigravityVersionMu.RLock()
 	if cachedAntigravityVersion != "" && time.Now().Before(antigravityVersionExpiry) {
 		v := clampAntigravityVersionFloor(cachedAntigravityVersion)

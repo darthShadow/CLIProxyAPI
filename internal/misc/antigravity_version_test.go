@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -534,4 +535,141 @@ func setAntigravityVersionProxyURLForTest(proxyURL string) func() {
 		antigravityVersionProxyProvider = oldProvider
 		antigravityVersionMu.Unlock()
 	}
+}
+
+func TestAntigravityVersionUpdaterStartsOnFirstRead(t *testing.T) {
+	var requests atomic.Int32
+	requested := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		select {
+		case requested <- struct{}{}:
+		default:
+		}
+		_, _ = w.Write([]byte("version: 2.37.1\n"))
+	}))
+	defer server.Close()
+	restoreURL := overrideAntigravityVersionURLsForTest(t, server.URL)
+	defer restoreURL()
+	restoreVersion := overrideAntigravityVersionCacheForTest(t, "", time.Time{})
+	defer restoreVersion()
+
+	restoreUpdater := resetAntigravityUpdaterStateForTest()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		restoreUpdater()
+	}()
+
+	ArmAntigravityVersionUpdater(ctx)
+	started := antigravityUpdaterActiveForTest()
+	if started {
+		t.Fatalf("antigravityUpdaterStarted after arming = %t, want false", started)
+	}
+	select {
+	case <-requested:
+		t.Fatalf("requests after arming = %d, want 0", requests.Load())
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("requests after arming = %d, want 0", got)
+	}
+
+	AntigravityLatestVersion()
+	select {
+	case <-requested:
+	case <-t.Context().Done():
+		t.Fatal("requests after first read = 0, want 1")
+	}
+	// Wait for the cache write before restoring package state.
+	for AntigravityLatestVersion() != "2.37.1" {
+		select {
+		case <-t.Context().Done():
+			t.Fatalf("AntigravityLatestVersion() = %q, want %q", AntigravityLatestVersion(), "2.37.1")
+		default:
+			runtime.Gosched()
+		}
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("requests after first read = %d, want 1", got)
+	}
+	ArmAntigravityVersionUpdater(ctx)
+	started = antigravityUpdaterActiveForTest()
+	if !started {
+		t.Fatalf("antigravityUpdaterStarted after rearming = %t, want true", started)
+	}
+	AntigravityLatestVersion()
+	select {
+	case <-requested:
+		t.Fatalf("requests after another arm and read = %d, want 1", requests.Load())
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("requests after another arm and read = %d, want 1", got)
+	}
+}
+
+func TestAntigravityLatestVersionUnarmedReadMakesNoRequest(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte("version: 2.37.1\n"))
+	}))
+	defer server.Close()
+	restoreURL := overrideAntigravityVersionURLsForTest(t, server.URL)
+	defer restoreURL()
+
+	restoreUpdater := resetAntigravityUpdaterStateForTest()
+	defer restoreUpdater()
+
+	for _, tc := range []struct {
+		name    string
+		version string
+		expiry  time.Time
+		want    string
+	}{
+		{name: "fallback", want: antigravityFallbackVersion},
+		{name: "cached", version: "2.37.0", expiry: time.Now().Add(time.Hour), want: "2.37.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restoreVersion := overrideAntigravityVersionCacheForTest(t, tc.version, tc.expiry)
+			defer restoreVersion()
+			if got := AntigravityLatestVersion(); got != tc.want {
+				t.Fatalf("unarmed AntigravityLatestVersion() = %q, want %q", got, tc.want)
+			}
+			if started := antigravityUpdaterActiveForTest(); started {
+				t.Fatalf("antigravityUpdaterStarted after unarmed read = %t, want false", started)
+			}
+		})
+	}
+	<-time.After(50 * time.Millisecond)
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("requests after unarmed reads = %d, want 0", got)
+	}
+}
+
+// resetAntigravityUpdaterStateForTest clears the armed and active updater state and returns its restore.
+func resetAntigravityUpdaterStateForTest() func() {
+	antigravityVersionMu.Lock()
+	oldArmedCtx, oldArmedProvider := antigravityArmedCtx, antigravityArmedProxyProvider
+	oldCtx, oldCancel := antigravityUpdaterCtx, antigravityUpdaterCancel
+	antigravityArmedCtx, antigravityArmedProxyProvider = nil, nil
+	antigravityUpdaterCtx, antigravityUpdaterCancel = nil, nil
+	antigravityVersionMu.Unlock()
+	return func() {
+		antigravityVersionMu.Lock()
+		if antigravityUpdaterCancel != nil {
+			antigravityUpdaterCancel()
+		}
+		antigravityArmedCtx, antigravityArmedProxyProvider = oldArmedCtx, oldArmedProvider
+		antigravityUpdaterCtx, antigravityUpdaterCancel = oldCtx, oldCancel
+		antigravityVersionMu.Unlock()
+	}
+}
+
+// antigravityUpdaterActiveForTest reports whether an updater goroutine is running.
+func antigravityUpdaterActiveForTest() bool {
+	antigravityVersionMu.RLock()
+	defer antigravityVersionMu.RUnlock()
+	return antigravityUpdaterCtx != nil && antigravityUpdaterCtx.Err() == nil
 }
