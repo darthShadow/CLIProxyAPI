@@ -27,6 +27,7 @@ import (
 func newTestTunnelAPIServer(t *testing.T, cfg *config.Config, opts ...ServerOption) *Server {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
+	cfg.Tunnel.Enabled = true
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	allOpts := append([]ServerOption{WithRequestLoggerFactory(nil)}, opts...)
 	return NewServer(cfg, auth.NewManager(nil, nil, nil), sdkaccess.NewManager(), cfgPath, allOpts...)
