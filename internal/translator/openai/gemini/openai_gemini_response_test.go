@@ -841,3 +841,67 @@ func TestConvertOpenAIResponseToGeminiNonStream_NullUsageIgnored(t *testing.T) {
 		t.Fatalf("text = %q, want hello; payload=%s", got, out)
 	}
 }
+
+func TestConvertOpenAIResponseToGemini_FillsMissingToolSummary(t *testing.T) {
+	declare := func(function, required string) []byte {
+		return []byte(`{"tools":[{"type":"function","function":{"name":"` + function + `","parameters":{"type":"object","required":[` + required + `]}}}]}`)
+	}
+	declared := declare("run_command", `"CommandLine","toolSummary"`)
+
+	cases := []struct {
+		name     string
+		function string
+		request  []byte
+		args     string
+		want     string // expected functionCall.args.toolSummary; "" means the key must stay absent
+	}{
+		{"missing and required", "run_command", declared, `{"CommandLine":"git status --short","WaitMsBeforeAsync":500}`, "git status --short"},
+		{"long command is cut to five words", "run_command", declared, `{"CommandLine":"go test -p=1 ./internal/translator/... -run TestX -v"}`, "go test -p=1 ./internal/translator/... -run"},
+		{"already present", "run_command", declared, `{"CommandLine":"ls","toolSummary":"Directory listing"}`, "Directory listing"},
+		{"no command line", "run_command", declared, `{"WaitMsBeforeAsync":500}`, ""},
+		{"not required by the request", "run_command", declare("run_command", `"CommandLine"`), `{"CommandLine":"ls"}`, ""},
+		{"no request schema", "run_command", nil, `{"CommandLine":"ls"}`, ""},
+		{"another function requiring it", "view_file", declare("view_file", `"CommandLine","toolSummary"`), `{"CommandLine":"ls"}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			nonStream := []byte(`{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"` + tc.function + `","arguments":` + quoteJSON(tc.args) + `}}]},"finish_reason":"tool_calls"}]}`)
+			out := ConvertOpenAIResponseToGeminiNonStream(context.Background(), "m", nil, tc.request, nonStream, nil)
+			assertToolSummary(t, "non-stream", out, tc.want, tc.args)
+
+			var param any
+			ConvertOpenAIResponseToGemini(context.Background(), "m", nil, tc.request, []byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"`+tc.function+`","arguments":`+quoteJSON(tc.args)+`}}]}}]}`), &param)
+			chunks := ConvertOpenAIResponseToGemini(context.Background(), "m", nil, tc.request, []byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`), &param)
+			if len(chunks) == 0 {
+				t.Fatalf("stream output is empty")
+			}
+			assertToolSummary(t, "stream", chunks[len(chunks)-1], tc.want, tc.args)
+		})
+	}
+}
+
+func quoteJSON(s string) string {
+	doc := ojson.NewDocString(`{}`)
+	_ = doc.Set("v", s)
+	return ojson.GetBytesNoCopy(doc.Bytes(), "v").Raw
+}
+
+// assertToolSummary checks toolSummary equals want (absent when want is empty) and that every other argument is unchanged.
+func assertToolSummary(t *testing.T, path string, out []byte, want, origArgs string) {
+	t.Helper()
+	args := ojson.GetBytesNoCopy(out, "candidates.0.content.parts.0.functionCall.args")
+	got := args.Get("toolSummary")
+	if want == "" {
+		if got.Exists() {
+			t.Fatalf("%s: toolSummary = %q, want absent; out=%s", path, got.String(), out)
+		}
+	} else if got.String() != want {
+		t.Fatalf("%s: toolSummary = %q, want %q; out=%s", path, got.String(), want, out)
+	}
+	ojson.Parse(origArgs).ForEach(func(k, v ojson.Result) bool {
+		if k.String() != "toolSummary" && args.Get(k.String()).Raw != v.Raw {
+			t.Fatalf("%s: argument %s = %s, want %s", path, k.String(), args.Get(k.String()).Raw, v.Raw)
+		}
+		return true
+	})
+}

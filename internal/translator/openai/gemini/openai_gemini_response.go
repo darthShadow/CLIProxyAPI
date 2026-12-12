@@ -244,7 +244,7 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, originalRequestR
 							_ = templateDoc.Set(idPath, accumulator.ID)
 						}
 						_ = templateDoc.Set(namePath, accumulator.Name)
-						_ = templateDoc.SetRaw(argsPath, parseArgsToObjectRaw(accumulator.Arguments.String()))
+						_ = templateDoc.SetRaw(argsPath, fillMissingToolSummary(requestRawJSON, accumulator.Name, parseArgsToObjectRaw(accumulator.Arguments.String())))
 						if accumulator.ThoughtSignature != "" {
 							sigPath := fmt.Sprintf("candidates.0.content.parts.%d.thoughtSignature", partIndex)
 							_ = templateDoc.Set(sigPath, accumulator.ThoughtSignature)
@@ -362,6 +362,39 @@ func parseArgsToObjectRaw(argsStr string) string {
 
 	// Fallback: return empty object when parsing fails
 	return "{}"
+}
+
+// fillMissingToolSummary adds a short toolSummary to a run_command call's arguments when the request declared
+// run_command with toolSummary required, the reply left it out, and the reply carries a CommandLine to summarize.
+//
+// DLab workaround: DLab drops toolSummary from the run_command calls it returns, and the Antigravity client
+// rejects a call without it. Remove this once DLab passes toolSummary through.
+func fillMissingToolSummary(requestRawJSON []byte, functionName, argsRaw string) string {
+	if functionName != "run_command" || len(requestRawJSON) == 0 || ojson.Get(argsRaw, "toolSummary").Exists() {
+		return argsRaw
+	}
+	words := strings.Fields(ojson.Get(argsRaw, "CommandLine").String())
+	if len(words) == 0 {
+		return argsRaw
+	}
+	required := false
+	ojson.GetBytesNoCopy(requestRawJSON, "tools").ForEach(func(_, tool ojson.Result) bool {
+		if tool.Get("function.name").String() != functionName {
+			return true
+		}
+		for _, name := range tool.Get("function.parameters.required").Array() {
+			if name.String() == "toolSummary" {
+				required = true
+			}
+		}
+		return false
+	})
+	if !required {
+		return argsRaw
+	}
+	doc := ojson.NewDocString(argsRaw)
+	_ = doc.Set("toolSummary", strings.Join(words[:min(len(words), 5)], " "))
+	return doc.String()
 }
 
 func escapeSjsonPathKey(key string) string {
@@ -673,7 +706,7 @@ func ConvertOpenAIResponseToGeminiNonStream(_ context.Context, _ string, origina
 							_ = partDoc.Set("functionCall.id", functionID)
 						}
 						_ = partDoc.Set("functionCall.name", functionName)
-						_ = partDoc.SetRaw("functionCall.args", parseArgsToObjectRaw(functionArgs))
+						_ = partDoc.SetRaw("functionCall.args", fillMissingToolSummary(requestRawJSON, functionName, parseArgsToObjectRaw(functionArgs)))
 						if thoughtSig := openAIToolCallThoughtSignature(toolCall); thoughtSig != "" {
 							_ = partDoc.Set("thoughtSignature", thoughtSig)
 						}
