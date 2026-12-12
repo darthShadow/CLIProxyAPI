@@ -46,15 +46,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	streamCtx, cancel := context.WithCancel(ctx)
 	// Duplex successors bypass dispatch, including automatic steering responses.
 	// Reader usage reporting uses ctx so post-cancel failure publishing still has
-	// request metadata; writer-side local HTTP calls derive from streamCtx so an
-	// upstream websocket disconnect cancels in-flight HTTP compaction immediately.
+	// request metadata.
 	followupCtx := ctx
-	writerFollowupCtx := streamCtx
 	if selection := coreusage.HomeSelectionFromContext(ctx); selection != nil {
 		reusedSelection := *selection
 		reusedSelection.Reused = true
 		followupCtx = coreusage.WithHomeSelection(ctx, reusedSelection)
-		writerFollowupCtx = coreusage.WithHomeSelection(streamCtx, reusedSelection)
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	// This first frame was successfully written by ExecuteStream before handoff.
@@ -85,10 +82,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	var responseOrder []string
 	firstResponse := true
 	responseActive := false
-	terminalDeliveryPending := false
-	localCompactionDeliveredAny := false
-	localCompactionItems := make(map[string]string)
-	var localCompactionOrder []string
 	storeResponseSettingsLocked := func(id string, snapshot *codexWebsocketPrepared) {
 		if id == "" || snapshot == nil {
 			return
@@ -376,7 +369,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				prevID = latestTurnResponseID
 				payload, _ = ojson.SetBytes(payload, "previous_response_id", prevID)
 			}
-			localCompactionItem, hasLocalCompactionParent := localCompactionItems[prevID]
 			wrongParent := false
 			for _, accepted := range acceptedSteers {
 				if accepted.successorID == "" && prevID != waitingParent {
@@ -390,7 +382,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				return true
 			}
-			if prevID != "" && !hasLocalCompactionParent && helps.RecognizedResponsesCompactionResponseID(prevID) {
+			if prevID != "" && helps.RecognizedResponsesCompactionResponseID(prevID) {
 				return rejectPreviousResponseNotFound(eventID)
 			}
 			model := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "model").String())
@@ -414,7 +406,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			parentSettings := responseSettings[prevID]
 			metadataMu.Unlock()
 			managed := helps.HasCodexSessionInstructionMarker(createDoc, opts.SourceFormat) || (parentSettings != nil && parentSettings.sessionInstructions.Managed())
-			if (isAppend || hasLocalCompactionParent) && !managed && !createDoc.Get("instructions").Exists() {
+			// No local compaction parent exists: the proxy writes no summary.
+			// if (isAppend || hasLocalCompactionParent) && !managed && !createDoc.Get("instructions").Exists() {
+			if isAppend && !managed && !createDoc.Get("instructions").Exists() {
 				// Inherit normalized settings before user rules, not the previous final body.
 				var instructions string
 				if parentSettings != nil {
@@ -431,28 +425,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					_ = createDoc.SetRaw("instructions", instructions)
 				}
 			}
-			if hasLocalCompactionParent {
-				existingInput := createDoc.Get("input")
-				rebuiltItems := make([]string, 0, 2)
-				rebuiltItems = append(rebuiltItems, localCompactionItem)
-				switch {
-				case existingInput.IsArray():
-					for _, item := range existingInput.Array() {
-						rebuiltItems = append(rebuiltItems, item.Raw)
-					}
-				case existingInput.Type == ojson.String:
-					message := ojson.NewDocString(`{"type":"message","role":"user"}`)
-					_ = message.Set("content", existingInput.String())
-					rebuiltItems = append(rebuiltItems, message.String())
-				case existingInput.Exists():
-					return emitDuplexError(http.StatusBadRequest, "invalid_request_error", "", "input", "input must be a string or an array", eventID)
-				}
-				_ = createDoc.SetRaw("input", "["+strings.Join(rebuiltItems, ",")+"]")
-				_ = createDoc.Delete("previous_response_id")
-				_ = createDoc.Set("type", "response.create")
-				isAppend = false
-				prevID = ""
-			}
 			payload = createDoc.Bytes()
 			nextReq, nextOpts := req, opts
 			// Dispatch already resolved aliases to the bound upstream execution model.
@@ -463,132 +435,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextOpts.Headers = turnHeaders
 			turnBaseModel := thinking.ParseSuffix(nextReq.Model).ModelName
 			if turnIsCompat := e.resolveCodexModelIsCompat(auth, nextReq, turnBaseModel); e.shouldCompactCompatResponsesTrigger(turnIsCompat, nextReq, nextOpts) {
-				if _, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
-					expandStatus := http.StatusBadRequest
-					var statusHolder interface{ StatusCode() int }
-					if errors.As(errExpand, &statusHolder) && statusHolder.StatusCode() > 0 {
-						expandStatus = statusHolder.StatusCode()
-					}
-					return emitDuplexError(expandStatus, "invalid_request_error", "", "", errExpand.Error(), eventID)
-				}
-				if prevID != "" || isAppend {
-					return rejectPreviousResponseNotFound(eventID)
-				}
-				if !helps.HasResponsesCompactionConversationInput(nextReq.Payload) {
-					return emitDuplexError(http.StatusBadRequest, "invalid_request_error", "", "", "local summary compaction requires non-empty conversation input", eventID)
-				}
-				if !waitFor(func() bool {
-					ready := !firstResponse && !responseActive && !terminalDeliveryPending && len(pending) == 0 && len(unacknowledgedSteers) == 0 && !automaticActive
-					if e.duplexStateObserver != nil {
-						e.duplexStateObserver("compaction_wait", ready)
-					}
-					return ready
-				}) {
-					return false
-				}
-				if !cliproxyexecutor.WebsocketAuthEnabled(streamCtx, auth.ID) {
-					fail(fmt.Errorf("websocket credential is no longer enabled"))
-					return false
-				}
-				// Build business settings snapshot from the turn request (before summary
-				// prompt preparation strips tools/fields) so subsequent response.append
-				// or synthetic-parent continuations inherit this turn's instructions.
-				snapshotDoc := ojson.NewDoc([]byte("{}"))
-				if reasoning := ojson.GetBytesNoCopy(nextReq.Payload, "reasoning"); reasoning.Exists() {
-					_ = snapshotDoc.SetRawBytes("reasoning", []byte(reasoning.Raw))
-				}
-				if inst := ojson.GetBytesNoCopy(nextReq.Payload, "instructions"); inst.Exists() {
-					_ = snapshotDoc.SetRawBytes("instructions", []byte(inst.Raw))
-				} else if initial != nil && initial.unconfiguredInstructions != "" {
-					_ = snapshotDoc.SetRaw("instructions", initial.unconfiguredInstructions)
-				}
-				if serviceTier := ojson.GetBytesNoCopy(nextReq.Payload, "service_tier"); serviceTier.Exists() {
-					_ = snapshotDoc.SetRawBytes("service_tier", []byte(serviceTier.Raw))
-				}
-				compactionSettings := &codexWebsocketPrepared{
-					to:                       sdktranslator.FromString("codex"),
-					clientBody:               snapshotDoc.Bytes(),
-					unconfiguredInstructions: strings.Clone(snapshotDoc.Get("instructions").Raw),
-				}
-				metadataMu.Lock()
-				localCompactionDeliveredAny = false
-				metadataMu.Unlock()
-				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(writerFollowupCtx, auth, nextReq, nextOpts)
-				if errCompact != nil {
-					if streamCtx.Err() != nil {
-						return false
-					}
-					var statusHolder interface{ StatusCode() int }
-					status := http.StatusBadGateway
-					if errors.As(errCompact, &statusHolder) && statusHolder.StatusCode() > 0 {
-						status = statusHolder.StatusCode()
-					}
-					var requestScoped interface{ IsRequestScoped() bool }
-					isRequestScoped := errors.As(errCompact, &requestScoped) && requestScoped.IsRequestScoped()
-					if !isRequestScoped && (status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests) {
-						failWithClassification(errCompact, true)
-						return false
-					}
-					errType := "server_error"
-					if status >= 400 && status < 500 {
-						errType = "invalid_request_error"
-					}
-					return emitDuplexError(status, errType, "", "", errCompact.Error(), eventID)
-				}
-				chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(turnBaseModel, compactionResp.Payload)
-				if errChunks != nil {
-					return emitDuplexError(http.StatusBadGateway, "server_error", "", "", errChunks.Error(), eventID)
-				}
-				compactedRespID := ""
-				compactedItemRaw := ""
-				for i := len(chunks) - 1; i >= 0; i-- {
-					for _, line := range bytes.Split(chunks[i], []byte("\n")) {
-						trimmedLine := bytes.TrimSpace(line)
-						if !bytes.HasPrefix(trimmedLine, dataTag) {
-							continue
-						}
-						eventData := bytes.TrimSpace(trimmedLine[len(dataTag):])
-						if ojson.GetBytesNoCopy(eventData, "type").String() == "response.completed" {
-							compactedRespID = strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(eventData, "response.id").String()))
-							compactedItemRaw = strings.Clone(ojson.GetBytesNoCopy(eventData, "response.output.0").Raw)
-							break
-						}
-					}
-					if compactedRespID != "" {
-						break
-					}
-				}
-				if compactedRespID != "" && compactedItemRaw != "" {
-					metadataMu.Lock()
-					latestTurnResponseID = compactedRespID
-					waitingParent = ""
-					storeResponseSettingsLocked(compactedRespID, compactionSettings)
-					localCompactionItems[compactedRespID] = compactedItemRaw
-					localCompactionOrder = append(localCompactionOrder, compactedRespID)
-					if len(localCompactionOrder) > 16 {
-						delete(localCompactionItems, localCompactionOrder[0])
-						localCompactionOrder = localCompactionOrder[1:]
-					}
-					metadataMu.Unlock()
-					sess.clearDuplexWaitingParent(conn)
-				}
-				for idx, chunk := range chunks {
-					select {
-					case out <- cliproxyexecutor.StreamChunk{Payload: chunk}:
-						if idx == 0 {
-							metadataMu.Lock()
-							localCompactionDeliveredAny = true
-							metadataMu.Unlock()
-						}
-					case <-streamCtx.Done():
-						return false
-					}
-				}
-				metadataMu.Lock()
-				localCompactionDeliveredAny = false
-				metadataMu.Unlock()
-				consumedPayload = nil
-				return true
+				// The proxy writes no summary. Answer the trigger with one 501 error
+				// frame and keep the stream open for the next turn.
+				status := http.StatusNotImplemented
+				return emitDuplexError(status, "server_error", "", "", compactionSummaryNotSupportedError().Error(), eventID)
 			}
 			prepared, errPrepare := e.prepareCodexWebsocketStream(streamCtx, auth, nextReq, nextOpts, sess)
 			if errPrepare != nil {
@@ -916,8 +766,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						for _, queued := range pendingCreates {
 							abandon(queued, true)
 						}
-						abandon(consumedPayload, !localCompactionDeliveredAny)
-						if !firstResponse && !responseActive && len(consumedPayload) > 0 && len(turnErr.Abandoned) == 0 && !localCompactionDeliveredAny {
+						abandon(consumedPayload, true)
+						if !firstResponse && !responseActive && len(consumedPayload) > 0 && len(turnErr.Abandoned) == 0 {
 							turnErr.NotSent = true
 						}
 						if !firstResponse && !responseActive && len(turnErr.Abandoned) > 0 {
@@ -1106,11 +956,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					eventPrepared, pending = pending[0], pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
-					terminalDeliveryPending = true
 				} else if !ambiguous {
 					responseActive = false
 					automaticActive = false
-					terminalDeliveryPending = true
 				}
 				metadataMu.Unlock()
 				wakeWriter()
@@ -1184,7 +1032,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Lock()
 				responseActive = false
 				automaticActive = false
-				terminalDeliveryPending = true
 				metadataMu.Unlock()
 				payload = normalizeCodexWebsocketCompletion(payload)
 				if !current.preserveNativeOutput {
@@ -1199,17 +1046,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					reporter.EnsurePublished(ctx)
 				}
 				publishCodexImageToolUsageWithOutputItems(ctx, reporter, current.clientBody, payload, outputItems, outputFallback)
-				if e.duplexStateObserver != nil {
-					e.duplexStateObserver("terminal_pending", false)
-				}
 			}
 			if !send(cliproxyexecutor.StreamChunk{Payload: helps.EnsureResponsesUsageDetails(payload), Incomplete: eventType == "response.incomplete"}) {
 				return
 			}
 			if isCodexTerminalEventType(eventType) {
-				metadataMu.Lock()
-				terminalDeliveryPending = false
-				metadataMu.Unlock()
 				wakeWriter()
 			}
 			if establishing {

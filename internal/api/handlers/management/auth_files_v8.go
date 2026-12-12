@@ -319,6 +319,13 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		}
 	}
 
+	// Login verification sends a model request, which the proxy never makes
+	// (ADR 0002). Refuse before any session, lookup, or disk read.
+	if verifyAfterLogin || verifyModel != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "login verification is not supported: the proxy sends no model request of its own"})
+		return
+	}
+
 	reqDomain := firstNonEmpty(strings.TrimSpace(c.Query("domain")), strings.TrimSpace(c.Query("channel")), oauthSessionDomainFromContext(c))
 	if provider != "" {
 		normalizedProvider, okProvider := normalizeOAuthProviderWithDomain(provider, reqDomain)

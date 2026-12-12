@@ -17,48 +17,6 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-type codexCompactionSummaryContextKey struct{}
-
-type codexCompactionSummaryState struct {
-	provider       string
-	baseModel      string
-	compactionOpts cliproxyexecutor.Options
-	decision       cliproxyexecutor.CompactionHookResponse
-}
-
-func withCodexCompactionSummary(ctx context.Context, provider, baseModel string, compactionOpts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	decisionCopy := decision
-	decisionCopy.Headers = decision.Headers.Clone()
-	return context.WithValue(ctx, codexCompactionSummaryContextKey{}, &codexCompactionSummaryState{
-		provider:       provider,
-		baseModel:      baseModel,
-		compactionOpts: compactionOpts,
-		decision:       decisionCopy,
-	})
-}
-
-func withoutCodexCompactionSummary(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, codexCompactionSummaryContextKey{}, (*codexCompactionSummaryState)(nil))
-}
-
-func codexCompactionSummaryStateFromContext(ctx context.Context) *codexCompactionSummaryState {
-	if ctx == nil {
-		return nil
-	}
-	state, _ := ctx.Value(codexCompactionSummaryContextKey{}).(*codexCompactionSummaryState)
-	return state
-}
-
-func codexCompactionSummaryFromContext(ctx context.Context) bool {
-	return codexCompactionSummaryStateFromContext(ctx) != nil
-}
-
 func rejectSyntheticCompactionPreviousResponseID(ctx context.Context, payload []byte) error {
 	prevID := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "previous_response_id").String())
 	if !helps.RecognizedResponsesCompactionResponseID(prevID) {
@@ -74,30 +32,6 @@ func rejectSyntheticCompactionPreviousResponseID(ctx context.Context, payload []
 		code: http.StatusBadRequest,
 		msg:  "previous_response_id references a local compaction response; resend full conversation input without previous_response_id",
 	}
-}
-
-func validateCodexLocalCompactionSource(ctx context.Context, payload []byte) error {
-	prevID := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "previous_response_id").String())
-	reqType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
-	if prevID != "" || reqType == "response.append" {
-		if cliproxyexecutor.DownstreamWebsocket(ctx) {
-			return &cliproxyexecutor.UpstreamWebsocketTurnError{
-				FullContextRequired: true,
-				EventID:             strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "event_id").String())),
-			}
-		}
-		return statusErr{
-			code: http.StatusBadRequest,
-			msg:  "local summary compaction requires full conversation input without previous_response_id",
-		}
-	}
-	if !helps.HasResponsesCompactionConversationInput(payload) {
-		return statusErr{
-			code: http.StatusBadRequest,
-			msg:  "local summary compaction requires non-empty conversation input",
-		}
-	}
-	return nil
 }
 
 func (e *CodexExecutor) expandCodexResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, baseModel string) (bool, error) {
@@ -132,8 +66,8 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	if errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if !codexCompactionSummaryFromContext(ctx) && e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
-		return e.executeCodexResponsesCompaction(ctx, auth, req, opts)
+	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
+		return resp, compactionSummaryNotSupportedError()
 	}
 	if errPrev := rejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
 		return resp, errPrev
@@ -187,13 +121,10 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
 	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
-	isCompactionSummary := codexCompactionSummaryFromContext(ctx)
-	if !isCompactionSummary {
-		ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
-	}
+	ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
 	if !useSIWC {
 		normalizeCodexInstructionsDoc(doc, helps.IsNativeCodexRequest(req.Payload, opts))
-		if !isCompactionSummary && helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
+		if helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
 			checkModel := req.Model
 			if strings.TrimSpace(checkModel) == "" {
 				checkModel = baseModel
@@ -215,7 +146,9 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	}
 	sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDoc(ctx, "codex executor", doc, isCompat, targetModel, baseURL)
 
-	sessionInstructions, errSession := helps.PrepareCodexSessionInstructions(ctx, doc, req, opts, nil, nil, isCompactionSummary)
+	// The proxy sends no compaction summary of its own, so this request is never one.
+	// sessionInstructions, errSession := helps.PrepareCodexSessionInstructions(ctx, doc, req, opts, nil, nil, isCompactionSummary)
+	sessionInstructions, errSession := helps.PrepareCodexSessionInstructions(ctx, doc, req, opts, nil, nil, false)
 	if errSession != nil {
 		return resp, errSession
 	}
@@ -367,38 +300,6 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		if responseFormat == sdktranslator.FormatOpenAIResponse {
 			out = helps.EnsureResponsesUsageDetails(out)
 		}
-		if summaryState := codexCompactionSummaryStateFromContext(ctx); summaryState != nil {
-			if eventType == "response.incomplete" {
-				err = statusErr{code: http.StatusBadGateway, msg: "compaction summary response status is \"incomplete\", want \"completed\""}
-				if hasDetail {
-					reporter.PublishFailureWithDetail(ctx, detail, err)
-				} else {
-					reporter.PublishFailure(ctx, err)
-				}
-				return cliproxyexecutor.Response{}, err
-			}
-			compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(withoutCodexCompactionSummary(ctx), summaryState.provider, req.Model, summaryState.baseModel, summaryState.compactionOpts, summaryState.decision, out)
-			if errBuild != nil {
-				err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
-				if hasDetail {
-					reporter.PublishFailureWithDetail(ctx, detail, err)
-				} else {
-					reporter.PublishFailure(ctx, err)
-				}
-				return cliproxyexecutor.Response{}, err
-			}
-			if hasDetail {
-				reporter.Publish(ctx, detail)
-			} else {
-				reporter.EnsurePublished(ctx)
-			}
-			publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, completedData, outputItemsByIndex, outputItemsFallback)
-			resp = cliproxyexecutor.Response{
-				Payload: compactedPayload,
-				Headers: helps.MergeCompactionHeaders(httpResp.Header.Clone(), summaryState.decision.Headers),
-			}
-			return resp, nil
-		}
 		if hasDetail {
 			reporter.Publish(ctx, detail)
 		}
@@ -416,63 +317,6 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	}
 	err = newCodexIncompleteStreamError()
 	return resp, err
-}
-
-func (e *CodexExecutor) executeCodexResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	var resp cliproxyexecutor.Response
-	sourcePayload := helps.ResponsesCompactionSourcePayload(req, opts)
-	if errValidate := validateCodexLocalCompactionSource(ctx, sourcePayload); errValidate != nil {
-		return resp, errValidate
-	}
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	decision := helps.EvaluatePluginCompaction(ctx, e.Identifier(), req, opts, baseModel, sourcePayload)
-	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
-		return resp, errReject
-	}
-	if helps.PluginCompactionHasTakeover(decision) {
-		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
-	}
-
-	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)
-	if errPrep != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
-	}
-	summaryReq := req
-	summaryReq.Payload = summaryPayload
-	summaryOpts := opts
-	summaryOpts.Alt = ""
-	summaryOpts.Stream = false
-	summaryOpts.OriginalRequest = nil
-	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
-	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
-	summaryOpts.CompactionHooks = nil
-
-	return e.Execute(withCodexCompactionSummary(ctx, e.Identifier(), baseModel, opts, decision), auth, summaryReq, summaryOpts)
-}
-
-func (e *CodexExecutor) executeCodexResponsesCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	cliproxyexecutor.MarkLocalWebsocketTurn(ctx)
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryResp, errSummary := e.executeCodexResponsesCompaction(ctx, auth, req, opts)
-	if errSummary != nil {
-		return nil, errSummary
-	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
-	if errChunks != nil {
-		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
-	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
 }
 
 func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {

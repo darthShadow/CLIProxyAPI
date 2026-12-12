@@ -212,6 +212,8 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
+		// A redirect comes back in the envelope; the relay sends no second request.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 

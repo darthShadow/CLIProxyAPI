@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -15,7 +14,6 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -94,39 +92,6 @@ func TestClaudeExecutor_CompactionPluginPromptOverrideSealAndReplay(t *testing.T
 		},
 	}
 
-	payload := []byte(`{"model":"claude-haiku-4-5-20251001","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix bug in app.go"}]}]}`)
-	resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
-		Model:   "claude-haiku-4-5-20251001",
-		Payload: payload,
-	}, cliproxyexecutor.Options{
-		Alt:             "responses/compact",
-		SourceFormat:    sdktranslator.FormatOpenAIResponse,
-		ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: payload,
-		CompactionHooks: hooks,
-	})
-	if errExec != nil {
-		t.Fatalf("Execute() error = %v", errExec)
-	}
-	if upstreamCalls.Load() != 1 {
-		t.Fatalf("upstreamCalls = %d, want 1", upstreamCalls.Load())
-	}
-	if !strings.Contains(string(seen), "Summarize file edits") || strings.Contains(string(seen), helps.DefaultCompactionSummaryPrompt) {
-		t.Fatalf("upstream request did not use overridden summary prompt: %s", string(seen))
-	}
-	if gotID := ojson.GetBytesNoCopy(resp.Payload, "id").String(); gotID != "resp_plugin_claude_1" {
-		t.Fatalf("response id = %q, want resp_plugin_claude_1", gotID)
-	}
-	if gotItemID := ojson.GetBytesNoCopy(resp.Payload, "output.0.id").String(); gotItemID != "cmp_plugin_claude_1" {
-		t.Fatalf("item id = %q, want cmp_plugin_claude_1", gotItemID)
-	}
-	if gotCapsule := ojson.GetBytesNoCopy(resp.Payload, "output.0.encrypted_content").String(); gotCapsule != "plugin-sealed-v1:claude-1" {
-		t.Fatalf("encrypted_content = %q, want plugin-sealed-v1:claude-1", gotCapsule)
-	}
-	if resp.Headers.Get("X-Compaction-Mode") != "override" {
-		t.Fatalf("X-Compaction-Mode header = %q, want override", resp.Headers.Get("X-Compaction-Mode"))
-	}
-
 	// Follow-up turn replaying the plugin capsule must expand it before calling Claude upstream.
 	replayPayload := []byte(`{"model":"claude-haiku-4-5-20251001","input":[{"type":"compaction","id":"cmp_plugin_claude_1","encrypted_content":"plugin-sealed-v1:claude-1"},{"type":"message","role":"user","content":[{"type":"input_text","text":"Continue"}]}]}`)
 	_, errReplay := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
@@ -143,100 +108,6 @@ func TestClaudeExecutor_CompactionPluginPromptOverrideSealAndReplay(t *testing.T
 	}
 	if !strings.Contains(string(seen), "Recovered plugin summary for Claude replay.") {
 		t.Fatalf("replay upstream payload did not contain expanded plugin summary: %s", string(seen))
-	}
-}
-
-func TestClaudeExecutor_CompactionPluginFullTakeoverAndReject(t *testing.T) {
-	var upstreamCalls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		upstreamCalls.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
-
-	exec := NewClaudeExecutor(&config.Config{})
-	auth := &cliproxyauth.Auth{Attributes: map[string]string{
-		"api_key":  "key-compaction",
-		"base_url": server.URL,
-	}}
-	payload := []byte(`{"model":"claude-haiku-4-5-20251001","stream":true,"input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
-
-	// Stream takeover bypasses upstream completely and preserves custom IDs in SSE frames.
-	takeoverHooks := &cliproxyexecutor.CompactionHooks{
-		Compact: func(_ context.Context, req cliproxyexecutor.CompactionHookRequest) cliproxyexecutor.CompactionHookResponse {
-			if !req.Stream {
-				t.Errorf("req.Stream = false, want true")
-			}
-			return cliproxyexecutor.CompactionHookResponse{
-				Handled:          true,
-				EncryptedContent: "plugin-takeover:stream-1",
-				ItemID:           "cmp_takeover_stream_1",
-				ResponseID:       "resp_takeover_stream_1",
-				Headers:          http.Header{"X-Takeover": []string{"yes"}},
-				Usage:            &cliproxyexecutor.CompactionUsage{InputTokens: 80, OutputTokens: 20, TotalTokens: 100},
-			}
-		},
-	}
-	streamRes, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
-		Model:   "claude-haiku-4-5-20251001",
-		Payload: payload,
-	}, cliproxyexecutor.Options{
-		Stream:          true,
-		SourceFormat:    sdktranslator.FormatOpenAIResponse,
-		ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: payload,
-		CompactionHooks: takeoverHooks,
-	})
-	if errStream != nil {
-		t.Fatalf("ExecuteStream() error = %v", errStream)
-	}
-	var buf bytes.Buffer
-	for ch := range streamRes.Chunks {
-		if ch.Err != nil {
-			t.Fatalf("stream chunk error = %v", ch.Err)
-		}
-		buf.Write(ch.Payload)
-	}
-	if upstreamCalls.Load() != 0 {
-		t.Fatalf("upstreamCalls = %d, want 0 for full plugin takeover", upstreamCalls.Load())
-	}
-	if streamRes.Headers.Get("X-Takeover") != "yes" {
-		t.Fatalf("X-Takeover header = %q, want yes", streamRes.Headers.Get("X-Takeover"))
-	}
-	if !strings.Contains(buf.String(), "cmp_takeover_stream_1") || !strings.Contains(buf.String(), "resp_takeover_stream_1") || !strings.Contains(buf.String(), "plugin-takeover:stream-1") {
-		t.Fatalf("stream output missing plugin IDs/capsule: %s", buf.String())
-	}
-
-	// Explicit rejection returns request-scoped + request-stop error without touching upstream.
-	rejectHooks := &cliproxyexecutor.CompactionHooks{
-		Compact: func(_ context.Context, _ cliproxyexecutor.CompactionHookRequest) cliproxyexecutor.CompactionHookResponse {
-			return cliproxyexecutor.CompactionHookResponse{
-				Handled:          true,
-				Reject:           true,
-				RejectStatusCode: http.StatusUnprocessableEntity,
-				RejectMessage:    "policy denied compaction",
-			}
-		},
-	}
-	_, errReject := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
-		Model:   "claude-haiku-4-5-20251001",
-		Payload: payload,
-	}, cliproxyexecutor.Options{
-		Alt:             "responses/compact",
-		SourceFormat:    sdktranslator.FormatOpenAIResponse,
-		ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: payload,
-		CompactionHooks: rejectHooks,
-	})
-	if errReject == nil {
-		t.Fatal("Execute(reject) error = nil, want rejection error")
-	}
-	var hookErr *helps.CompactionHookError
-	if !errors.As(errReject, &hookErr) || hookErr.StatusCode() != http.StatusUnprocessableEntity || !hookErr.IsRequestScoped() || !hookErr.IsRequestStop() {
-		t.Fatalf("errReject = %T (%v), want 422 *helps.CompactionHookError", errReject, errReject)
-	}
-	if upstreamCalls.Load() != 0 {
-		t.Fatalf("upstreamCalls = %d, want 0 after rejection", upstreamCalls.Load())
 	}
 }
 
@@ -321,28 +192,6 @@ func TestCodexExecutor_NativeCompactPassthroughUntouchedAndCompatPluginTakeover(
 		t.Fatalf("native response payload = %s", string(resp.Payload))
 	}
 
-	// 2. Codex compat model with compaction_trigger invokes plugin takeover locally.
-	compatPayload := []byte(`{"model":"deepseek-v4.1-flash","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
-	compatReq := cliproxyexecutor.Request{
-		Model:    "deepseek-v4.1-flash",
-		Payload:  compatPayload,
-		Metadata: map[string]any{"is_compat": true},
-	}
-	compatResp, errCompat := exec.Execute(context.Background(), auth, compatReq, cliproxyexecutor.Options{
-		SourceFormat:    sdktranslator.FormatOpenAIResponse,
-		ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: compatPayload,
-		CompactionHooks: hooks,
-	})
-	if errCompat != nil {
-		t.Fatalf("compat Execute(compaction_trigger) error = %v", errCompat)
-	}
-	if !compactHookCalled {
-		t.Fatal("plugin Compact hook was not called on Codex compat compaction_trigger")
-	}
-	if got := ojson.GetBytesNoCopy(compatResp.Payload, "output.0.encrypted_content").String(); got != "plugin-compat-capsule" {
-		t.Fatalf("compat encrypted_content = %q, want plugin-compat-capsule", got)
-	}
 }
 
 func TestKimiAndMetaAndOpenAICompat_PluginCompactionOptInAndPassthrough(t *testing.T) {
@@ -360,33 +209,6 @@ func TestKimiAndMetaAndOpenAICompat_PluginCompactionOptInAndPassthrough(t *testi
 	var statusHolder interface{ StatusCode() int }
 	if !errors.As(errKimiDefault, &statusHolder) || statusHolder.StatusCode() != http.StatusNotImplemented {
 		t.Fatalf("Kimi default /responses/compact err = %v, want 501", errKimiDefault)
-	}
-
-	// Kimi /responses/compact with plugin takeover -> succeeds cleanly.
-	kimiResp, errKimiPlugin := kimiExec.Execute(context.Background(), &cliproxyauth.Auth{}, cliproxyexecutor.Request{
-		Model:   "kimi-k3",
-		Payload: payload,
-	}, cliproxyexecutor.Options{
-		Alt:          "responses/compact",
-		SourceFormat: sdktranslator.FormatOpenAIResponse,
-		CompactionHooks: &cliproxyexecutor.CompactionHooks{
-			Compact: func(_ context.Context, req cliproxyexecutor.CompactionHookRequest) cliproxyexecutor.CompactionHookResponse {
-				if req.Provider != "kimi" || req.Alt != "responses/compact" {
-					t.Errorf("unexpected Kimi Compact req: %+v", req)
-				}
-				return cliproxyexecutor.CompactionHookResponse{
-					Handled:          true,
-					EncryptedContent: "kimi-plugin-capsule",
-					ItemID:           "cmp_kimi_plugin_1",
-				}
-			},
-		},
-	})
-	if errKimiPlugin != nil {
-		t.Fatalf("Kimi plugin /responses/compact err = %v", errKimiPlugin)
-	}
-	if got := ojson.GetBytesNoCopy(kimiResp.Payload, "output.0.encrypted_content").String(); got != "kimi-plugin-capsule" {
-		t.Fatalf("Kimi encrypted_content = %q, want kimi-plugin-capsule", got)
 	}
 
 	// Meta /responses/compact with plugin takeover -> succeeds cleanly; unhandled -> still 501.
@@ -407,250 +229,6 @@ func TestKimiAndMetaAndOpenAICompat_PluginCompactionOptInAndPassthrough(t *testi
 		t.Fatalf("Meta unhandled /responses/compact err = %v, want 501", errMetaUnhandled)
 	}
 
-	metaResp, errMetaPlugin := metaExec.Execute(context.Background(), &cliproxyauth.Auth{}, cliproxyexecutor.Request{
-		Model:   "muse-spark-1.2",
-		Payload: payload,
-	}, cliproxyexecutor.Options{
-		Alt:          "responses/compact",
-		SourceFormat: sdktranslator.FormatOpenAIResponse,
-		CompactionHooks: &cliproxyexecutor.CompactionHooks{
-			Compact: func(_ context.Context, _ cliproxyexecutor.CompactionHookRequest) cliproxyexecutor.CompactionHookResponse {
-				return cliproxyexecutor.CompactionHookResponse{
-					Handled: true,
-					Summary: "Meta summary sealed by core AES-GCM",
-				}
-			},
-		},
-	})
-	if errMetaPlugin != nil {
-		t.Fatalf("Meta plugin /responses/compact err = %v", errMetaPlugin)
-	}
-	metaCapsule := ojson.GetBytesNoCopy(metaResp.Payload, "output.0.encrypted_content").String()
-	unsealed, errUnseal := helps.UnsealAntigravityCompaction(metaCapsule)
-	if errUnseal != nil || unsealed != "Meta summary sealed by core AES-GCM" {
-		t.Fatalf("UnsealAntigravityCompaction() = (%q, %v), want Meta summary", unsealed, errUnseal)
-	}
-
-	// OpenAICompat compaction_trigger invokes plugin takeover cleanly.
-	oaiExec := NewOpenAICompatExecutor("openai-compat", &config.Config{})
-	triggerPayload := []byte(`{"model":"gpt-compat","input":[{"type":"message","role":"user","content":"hi"},{"type":"compaction_trigger"}]}`)
-	oaiResp, errOAI := oaiExec.Execute(context.Background(), &cliproxyauth.Auth{
-		Attributes: map[string]string{"base_url": "http://127.0.0.1:1/v1", "api_key": "k"},
-	}, cliproxyexecutor.Request{
-		Model:   "gpt-compat",
-		Payload: triggerPayload,
-	}, cliproxyexecutor.Options{
-		SourceFormat:    sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: triggerPayload,
-		CompactionHooks: &cliproxyexecutor.CompactionHooks{
-			Compact: func(_ context.Context, _ cliproxyexecutor.CompactionHookRequest) cliproxyexecutor.CompactionHookResponse {
-				return cliproxyexecutor.CompactionHookResponse{
-					Handled:          true,
-					EncryptedContent: "oai-plugin-capsule",
-					ItemID:           "cmp_oai_plugin_1",
-				}
-			},
-		},
-	})
-	if errOAI != nil {
-		t.Fatalf("OpenAICompat plugin compaction_trigger err = %v", errOAI)
-	}
-	if got := ojson.GetBytesNoCopy(oaiResp.Payload, "output.0.encrypted_content").String(); got != "oai-plugin-capsule" {
-		t.Fatalf("OpenAICompat encrypted_content = %q, want oai-plugin-capsule", got)
-	}
-}
-
-func TestCodexWebsocketsExecutor_CompactionHookClearsWebsocketTransportAndAvoidsDeadlock(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, errUpgrade := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-		if errUpgrade != nil {
-			t.Errorf("upgrade error: %v", errUpgrade)
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, _, errRead := conn.ReadMessage()
-		if errRead != nil {
-			t.Errorf("read message error: %v", errRead)
-			return
-		}
-		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_ws_nested","output":[]}}`))
-		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_ws_nested","object":"response","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"nested ws summary"}]}],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}`))
-	}))
-	defer server.Close()
-
-	exec := NewCodexWebsocketsExecutor(&config.Config{
-		CodexKey: []config.CodexKey{{
-			APIKey:  "test-key",
-			BaseURL: server.URL,
-			Models:  []config.CodexModel{{Name: "deepseek-v4.1-flash", IsCompat: true}},
-		}},
-	})
-	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
-	auth := &cliproxyauth.Auth{
-		ID:       "codex-ws-f1-auth",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"api_key":    "test-key",
-			"base_url":   server.URL,
-			"websockets": "true",
-		},
-	}
-
-	payload := []byte(`{"model":"deepseek-v4.1-flash","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"compact me"}]},{"type":"compaction_trigger"}]}`)
-	var compactDownstreamWS bool
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ctx = cliproxyexecutor.WithDownstreamWebsocket(ctx)
-
-	result, errStream := exec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
-		Model:    "deepseek-v4.1-flash",
-		Payload:  payload,
-		Metadata: map[string]any{"is_compat": true},
-	}, cliproxyexecutor.Options{
-		SourceFormat:    sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: payload,
-		Stream:          true,
-		Metadata:        map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "codex-ws-f1-session"},
-		CompactionHooks: &cliproxyexecutor.CompactionHooks{
-			Compact: func(hookCtx context.Context, _ cliproxyexecutor.CompactionHookRequest) cliproxyexecutor.CompactionHookResponse {
-				compactDownstreamWS = cliproxyexecutor.DownstreamWebsocket(hookCtx)
-				// Simulate nested host.model.execute targeting the SAME CodexWebsocketsExecutor + SAME model
-				// on a detached ephemeral session while the outer ExecuteStream holds sess.reqMu.
-				nestedResp, errNested := exec.Execute(hookCtx, auth, cliproxyexecutor.Request{
-					Model:    "deepseek-v4.1-flash",
-					Payload:  []byte(`{"model":"deepseek-v4.1-flash","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"summarize"}]}]}`),
-					Metadata: map[string]any{"is_compat": true},
-				}, cliproxyexecutor.Options{
-					SourceFormat: sdktranslator.FormatOpenAIResponse,
-				})
-				if errNested != nil {
-					t.Errorf("nested CodexWebsocketsExecutor.Execute error = %v", errNested)
-					return cliproxyexecutor.CompactionHookResponse{}
-				}
-				summary := ojson.GetBytesNoCopy(nestedResp.Payload, "output.0.content.0.text").String()
-				return cliproxyexecutor.CompactionHookResponse{
-					Handled: true,
-					Summary: summary,
-				}
-			},
-		},
-	})
-	if errStream != nil {
-		t.Fatalf("ExecuteStream() error = %v", errStream)
-	}
-	if compactDownstreamWS {
-		t.Fatal("CompactionHooks.Compact received DownstreamWebsocket=true, want detached false")
-	}
-	var joined bytes.Buffer
-	for chunk := range result.Chunks {
-		if chunk.Err != nil {
-			t.Fatalf("stream chunk error = %v", chunk.Err)
-		}
-		joined.Write(chunk.Payload)
-	}
-	if !strings.Contains(joined.String(), "cpa-ag-compact-v1:") {
-		t.Fatalf("expected compacted stream output, got: %s", joined.String())
-	}
-}
-
-func TestCodexExecutor_SealCompactionNestedCodexHTTPExecuteDoesNotRecurse(t *testing.T) {
-	var upstreamCalls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callNum := upstreamCalls.Add(1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		text := "codex summary text"
-		if callNum == 2 {
-			text = "nested codex helper reply"
-		}
-		_, _ = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_upstream_" + string(rune('0'+callNum)) + "\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + text + "\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"))
-	}))
-	defer server.Close()
-
-	exec := NewCodexExecutor(&config.Config{
-		CodexKey: []config.CodexKey{{
-			APIKey:  "test-key",
-			BaseURL: server.URL,
-			Models:  []config.CodexModel{{Name: "deepseek-v4.1-flash", IsCompat: true}},
-		}},
-	})
-	auth := &cliproxyauth.Auth{
-		ID:       "codex-f2-auth",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"api_key":  "test-key",
-			"base_url": server.URL,
-		},
-	}
-	var sealCalls atomic.Int32
-	var nestedReply string
-	payload := []byte(`{"model":"deepseek-v4.1-flash","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"compaction_trigger"}]}`)
-
-	resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
-		Model:    "deepseek-v4.1-flash",
-		Payload:  payload,
-		Metadata: map[string]any{"is_compat": true},
-	}, cliproxyexecutor.Options{
-		SourceFormat:    sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: payload,
-		CompactionHooks: &cliproxyexecutor.CompactionHooks{
-			Compact: func(_ context.Context, _ cliproxyexecutor.CompactionHookRequest) cliproxyexecutor.CompactionHookResponse {
-				return cliproxyexecutor.CompactionHookResponse{
-					Handled:       true,
-					SummaryPrompt: "Summarize for F2 test.",
-					ResponseID:    "resp_codex_override_f7",
-					ItemID:        "cmp_codex_override_f7",
-				}
-			},
-			Seal: func(sealCtx context.Context, sealReq cliproxyexecutor.CompactionSealHookRequest) cliproxyexecutor.CompactionSealHookResponse {
-				if sealCalls.Add(1) > 1 {
-					t.Error("SealCompaction was re-entered recursively via nested Codex HTTP Execute")
-					return cliproxyexecutor.CompactionSealHookResponse{}
-				}
-				// Call CodexExecutor.Execute using sealCtx (matching host.model.execute inside SealCompaction).
-				nestedResp, errNested := exec.Execute(sealCtx, auth, cliproxyexecutor.Request{
-					Model:    "deepseek-v4.1-flash",
-					Payload:  []byte(`{"model":"deepseek-v4.1-flash","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"helper"}]}]}`),
-					Metadata: map[string]any{"is_compat": true},
-				}, cliproxyexecutor.Options{
-					SourceFormat: sdktranslator.FormatOpenAIResponse,
-				})
-				if errNested != nil {
-					t.Errorf("nested Codex Execute inside SealCompaction error = %v", errNested)
-					return cliproxyexecutor.CompactionSealHookResponse{}
-				}
-				if obj := ojson.GetBytesNoCopy(nestedResp.Payload, "object").String(); obj != "response" {
-					t.Errorf("nested Codex response object = %q, want normal response (not response.compaction)", obj)
-				}
-				nestedReply = ojson.GetBytesNoCopy(nestedResp.Payload, "output.0.content.0.text").String()
-				return cliproxyexecutor.CompactionSealHookResponse{
-					Handled:          true,
-					EncryptedContent: "sealed-f2:" + sealReq.Summary,
-				}
-			},
-		},
-	})
-	if errExec != nil {
-		t.Fatalf("Codex Execute error = %v", errExec)
-	}
-	if sealCalls.Load() != 1 {
-		t.Fatalf("sealCalls = %d, want 1", sealCalls.Load())
-	}
-	if upstreamCalls.Load() != 2 {
-		t.Fatalf("upstreamCalls = %d, want 2", upstreamCalls.Load())
-	}
-	if nestedReply != "nested codex helper reply" {
-		t.Fatalf("nestedReply = %q, want nested codex helper reply", nestedReply)
-	}
-	if got := ojson.GetBytesNoCopy(resp.Payload, "output.0.encrypted_content").String(); got != "sealed-f2:codex summary text" {
-		t.Fatalf("outer encrypted_content = %q, want sealed-f2:codex summary text", got)
-	}
-	if got := ojson.GetBytesNoCopy(resp.Payload, "id").String(); got != "resp_codex_override_f7" {
-		t.Fatalf("outer response id = %q, want resp_codex_override_f7", got)
-	}
-	if got := ojson.GetBytesNoCopy(resp.Payload, "output.0.id").String(); got != "cmp_codex_override_f7" {
-		t.Fatalf("outer item id = %q, want cmp_codex_override_f7", got)
-	}
 }
 
 func TestXAIExecutor_ExpandsPluginCapsulePreservesNativeCapsuleAndCompactPassthrough(t *testing.T) {
@@ -943,56 +521,11 @@ func TestCodexWebsocketsDuplex_ExpandRejectionEmitsPerTurnErrorAndKeepsConnectio
 	closeInput()
 }
 
-func TestClaudeExecutor_CompactionOverridePreservesCompactIDs(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"msg_f7","type":"message","role":"assistant","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"claude override summary"}],"usage":{"input_tokens":11,"output_tokens":4}}`))
-	}))
-	defer server.Close()
-
-	exec := NewClaudeExecutor(&config.Config{})
-	auth := &cliproxyauth.Auth{
-		ID:       "claude-f7-auth",
-		Provider: "claude",
-		Attributes: map[string]string{
-			"api_key":  "test-key",
-			"base_url": server.URL,
-		},
-	}
-	payload := []byte(`{"model":"claude-haiku-4-5-20251001","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
-	resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
-		Model:   "claude-haiku-4-5-20251001",
-		Payload: payload,
-	}, cliproxyexecutor.Options{
-		Alt:             "responses/compact",
-		SourceFormat:    sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: payload,
-		CompactionHooks: &cliproxyexecutor.CompactionHooks{
-			Compact: func(_ context.Context, _ cliproxyexecutor.CompactionHookRequest) cliproxyexecutor.CompactionHookResponse {
-				return cliproxyexecutor.CompactionHookResponse{
-					Handled:       true,
-					SummaryPrompt: "custom claude prompt",
-					ResponseID:    "resp_claude_f7",
-					ItemID:        "cmp_claude_f7",
-				}
-			},
-		},
-	})
-	if errExec != nil {
-		t.Fatalf("Claude Execute error = %v", errExec)
-	}
-	if got := ojson.GetBytesNoCopy(resp.Payload, "id").String(); got != "resp_claude_f7" {
-		t.Fatalf("Claude response id = %q, want resp_claude_f7", got)
-	}
-	if got := ojson.GetBytesNoCopy(resp.Payload, "output.0.id").String(); got != "cmp_claude_f7" {
-		t.Fatalf("Claude item id = %q, want cmp_claude_f7", got)
-	}
-}
-
-func TestDevinExecutor_CompactAltWithTriggerCallsPluginCompactOnce(t *testing.T) {
-	var seenBodies [][]byte
-	ctx := devinCompactionContext(devinCompactionTextFrames("devin builtin summary"), &seenBodies)
-
+// Fork: the proxy builds no compaction summary and never calls the plugin
+// compaction hook for a trigger, so a Devin compact request gets the 501 refusal
+// and the hook is not called (upstream asserted one hook call and a built-in
+// summary capsule).
+func TestDevinExecutor_CompactAltWithTriggerRefusesWithoutPluginCompact(t *testing.T) {
 	exec := NewDevinExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
 		ID:       "devin-f9-auth",
@@ -1003,7 +536,7 @@ func TestDevinExecutor_CompactAltWithTriggerCallsPluginCompactOnce(t *testing.T)
 	}
 	var compactCalls atomic.Int32
 	triggerPayload := []byte(`{"model":"devin/swe-2","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"compaction_trigger"}]}`)
-	resp, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+	_, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "devin/swe-2",
 		Payload: triggerPayload,
 	}, cliproxyexecutor.Options{
@@ -1017,15 +550,14 @@ func TestDevinExecutor_CompactAltWithTriggerCallsPluginCompactOnce(t *testing.T)
 			},
 		},
 	})
-	if errExec != nil {
-		t.Fatalf("Devin Execute error = %v", errExec)
+	var refusal compactionRefusalError
+	if !errors.As(errExec, &refusal) || refusal.code != http.StatusNotImplemented || refusal.msg != compactionRefusalText {
+		t.Fatalf("Devin Execute error = %v, want the 501 %q refusal", errExec, compactionRefusalText)
 	}
-	if compactCalls.Load() != 1 {
-		t.Fatalf("Devin Compact calls = %d, want 1", compactCalls.Load())
+	if !refusal.IsRequestScoped() {
+		t.Fatal("Devin refusal is not request-scoped")
 	}
-	capsule := ojson.GetBytesNoCopy(resp.Payload, "output.0.encrypted_content").String()
-	unsealed, errUnseal := helps.UnsealAntigravityCompaction(capsule)
-	if errUnseal != nil || unsealed != "devin builtin summary" {
-		t.Fatalf("UnsealAntigravityCompaction() = (%q, %v), want devin builtin summary", unsealed, errUnseal)
+	if compactCalls.Load() != 0 {
+		t.Fatalf("Devin Compact calls = %d, want 0", compactCalls.Load())
 	}
 }

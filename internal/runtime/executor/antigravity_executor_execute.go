@@ -219,7 +219,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 		}
 	}
 	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
-		return e.executeCompaction(ctx, auth, req, opts)
+		return resp, compactionSummaryNotSupportedError()
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if antigravityInTOSPause(e.cfg, auth) {
@@ -844,20 +844,13 @@ unaryLegLoop:
 	return resp, nil
 }
 
+// The proxy builds no compaction summary request, so nothing sets
+// antigravityPublicCompactionKey: these readers stay so upstream's call sites
+// compile unchanged, and each reports false or empty (fork: no model request
+// of its own).
 type antigravityPublicCompactionKey struct{}
 
 type antigravityPublicCompactionReplaySessionKey struct{}
-
-func withAntigravityPublicCompaction(ctx context.Context, replaySessionKey string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx = context.WithValue(ctx, antigravityPublicCompactionKey{}, true)
-	if replaySessionKey = strings.TrimSpace(replaySessionKey); replaySessionKey != "" {
-		ctx = context.WithValue(ctx, antigravityPublicCompactionReplaySessionKey{}, replaySessionKey)
-	}
-	return ctx
-}
 
 func isAntigravityPublicCompaction(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(antigravityPublicCompactionKey{}) == true
@@ -911,56 +904,6 @@ func validateAntigravityPublicCompactionSummary(payload []byte) error {
 		return statusErr{code: http.StatusBadGateway, msg: fmt.Errorf("extract summary: %w", errExtract).Error()}
 	}
 	return nil
-}
-
-func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	payload := helps.ResponsesCompactionSourcePayload(req, opts)
-	decision := helps.EvaluatePluginCompaction(ctx, e.Identifier(), req, opts, baseModel, payload)
-	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
-		return resp, errReject
-	}
-	if helps.PluginCompactionHasTakeover(decision) {
-		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
-	}
-
-	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
-	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(payload, baseModel, decision, true)
-	if errPrep != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
-	}
-
-	summaryReq := cliproxyexecutor.Request{
-		Model:    req.Model,
-		Payload:  summaryPayload,
-		Metadata: req.Metadata,
-	}
-	summaryOpts := opts
-	summaryOpts.Alt = ""
-	summaryOpts.Stream = false
-	summaryOpts.OriginalRequest = nil
-	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
-	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
-	summaryOpts.CompactionHooks = nil
-
-	summaryResp, errSummary := e.Execute(withAntigravityPublicCompaction(ctx, replaySessionKey), auth, summaryReq, summaryOpts)
-	if errSummary != nil {
-		return resp, errSummary
-	}
-	if errTools := validateAntigravityCompactionSummaryOutput(summaryResp.Payload); errTools != nil {
-		return resp, errTools
-	}
-
-	respBytes, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, e.Identifier(), req.Model, baseModel, opts, decision, summaryResp.Payload)
-	if errBuild != nil {
-		errCompaction := statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
-		helps.RecordAPIResponseError(ctx, e.cfg, errCompaction)
-		return resp, errCompaction
-	}
-	return cliproxyexecutor.Response{
-		Payload: respBytes,
-		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
-	}, nil
 }
 
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.

@@ -261,9 +261,9 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 			const mergedInteractivePrompt = "You are an interactive agent helping with software engineering tasks."
 			buildPayload := func(messagesJSON string) []byte {
 				billing := "x-anthropic-billing-header: cc_version=2.1.321." + fp + "; cc_entrypoint=" + tc.entrypoint + ";"
-				systemJSON := `[{"type":"text","text":"` + billing + `"},{"type":"text","text":"` + tc.identity + `","cache_control":{"type":"ephemeral"}}]`
+				systemJSON := `[{"type":"text","text":"` + billing + `"},{"type":"text","text":"` + tc.identity + `","cache_control":{"type":"ephemeral","ttl":"1h"}}]`
 				if tc.entrypoint == config.ClaudeCloakEntrypointCLI {
-					systemJSON = `[{"type":"text","text":"` + billing + `"},{"type":"text","text":"` + tc.identity + `","cache_control":{"type":"ephemeral"}},{"type":"text","text":"` + mergedInteractivePrompt + `","cache_control":{"type":"ephemeral"}}]`
+					systemJSON = `[{"type":"text","text":"` + billing + `"},{"type":"text","text":"` + tc.identity + `","cache_control":{"type":"ephemeral","ttl":"1h"}},{"type":"text","text":"` + mergedInteractivePrompt + `","cache_control":{"type":"ephemeral","ttl":"1h"}}]`
 				}
 				return []byte(
 					`{"model":"claude-opus-5-5","max_tokens":64,"system":` + systemJSON + `,"messages":` + messagesJSON + `,"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`,
@@ -663,7 +663,7 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 
 		fp := computeFingerprint("hello thread", "2.1.321")
 		userID := `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"` + sessionID + `"}`
-		payload := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"thread":{"type":"create"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+		payload := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"thread":{"type":"create"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		incoming := http.Header{
 			"User-Agent":     {"claude-cli/2.1.321 (external, cli)"},
 			"X-App":          {"cli"},
@@ -706,7 +706,7 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		// keeps thinking.type=disabled (using claude-sonnet-4-6, which allows
 		// disabling thinking) preserves caller-declared effort/thinking-display-updates
 		// capabilities ahead of extended-cache-ttl, cache-diagnosis, and message-threads.
-		disabledPayload := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"thread":{"type":"create"},"thinking":{"type":"disabled"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+		disabledPayload := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"thread":{"type":"create"},"thinking":{"type":"disabled"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		disabledIncoming := incoming.Clone()
 		disabledIncoming.Set("Anthropic-Beta", "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18,message-threads-2026-08-12,custom-thread-cap-2026-09-01")
 		if _, errExec := NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-sonnet-4-6", Payload: disabledPayload}, cliproxyexecutor.Options{
@@ -739,7 +739,7 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		// Repeat with effort and thinking-display-updates declared in the JSON
 		// body's "betas" array instead of the Anthropic-Beta header; relative
 		// first-party ordering must remain identical.
-		bodyDeclaredPayload := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"thread":{"type":"create"},"thinking":{"type":"disabled"},"betas":["effort-2025-11-24","thinking-display-updates-2026-08-18"],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+		bodyDeclaredPayload := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"thread":{"type":"create"},"thinking":{"type":"disabled"},"betas":["effort-2025-11-24","thinking-display-updates-2026-08-18"],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		bodyDeclaredIncoming := incoming.Clone()
 		bodyDeclaredIncoming.Set("Anthropic-Beta", "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,message-threads-2026-08-12,custom-thread-cap-2026-09-01")
 		if _, errExec := NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-sonnet-4-6", Payload: bodyDeclaredPayload}, cliproxyexecutor.Options{

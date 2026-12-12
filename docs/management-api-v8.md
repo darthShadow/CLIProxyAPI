@@ -169,7 +169,7 @@ retain the corresponding business operation's fields.
 | `/config/upstream/<provider>` | GET, PUT, PATCH, DELETE | Manage shared provider settings. |
 | `/server/server-id` | GET | Get the active deployment UUID. |
 | `/server/latest-version` | GET | Get latest release information. |
-| `/requests/api-call` | POST | Make an authenticated upstream call. |
+| `/requests/api-call` | POST | Relay the Claude usage read (`GET https://api.anthropic.com/api/oauth/usage`) for a Claude login; any other request gets 403. |
 | `/routing/cooldown/reset` | POST | Clear credential cooldown. |
 | `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
@@ -185,9 +185,8 @@ retain the corresponding business operation's fields.
 | `/credentials/status` | PATCH | Change credential status. |
 | `/credentials/fields` | PATCH | Change credential fields. |
 | `/credentials/refresh` | POST | Refresh credentials. |
-| `/credentials/verify` | POST | Run an operator-triggered, account-pinned inference verification using an isolated session and minimal 1-token prompt. |
 | `/oauth/import?provider=vertex` | POST | Import a Vertex service account using a multipart `file` upload. |
-| `/oauth/auth-url?provider=<provider>` | GET, POST | Start built-in or plugin OAuth (supports `name`/`auth_index` for targeted credential recovery and optional `verify` opt-in). |
+| `/oauth/auth-url?provider=<provider>` | GET, POST | Start built-in or plugin OAuth (supports `name`/`auth_index` for targeted credential recovery). |
 | `/oauth/siwc/bind` | POST | Start SIWC binding to an existing file-backed Codex OAuth credential. |
 | `/oauth/siwc/status` | GET | Read local SIWC credential status (`off`, `valid`, or `invalid`). |
 | `/oauth/status?state=<state>` | GET | Get login status. |
@@ -213,11 +212,9 @@ Authorization: Bearer <management-key>
 Keep any provider-specific login parameters in the query string. To target recovery
 at a specific existing credential, pass `name` (or `auth_index`) via query parameter
 or POST JSON body; authenticating a different account will be rejected rather than
-overwriting or clearing the target credential's recovery state. By default, post-login
-inference verification is not executed automatically to avoid unexpected token
-consumption; operators may explicitly opt in by passing `verify: true` (and optional
-`verify_model`) when starting the targeted login, or trigger verification explicitly
-after adoption via `POST /v8/management/credentials/verify` (`{"name":"<file>","model":"<optional-model>"}`).
+overwriting or clearing the target credential's recovery state. Post-login inference
+verification is not supported: the proxy sends no model request of its own, so a login
+started with `verify: true` gets 400.
 The login response includes the authorization URL and a session `state` (plus `target_auth_id`
 when targeted). Use that state for status queries and cancellation.
 

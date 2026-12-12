@@ -26,7 +26,7 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		return nil, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
-		return e.executeMetaCompactionStream(ctx, auth, req, opts)
+		return nil, compactionSummaryNotSupportedError()
 	}
 
 	enriched, errAuth := e.ensureAuth(ctx, auth)

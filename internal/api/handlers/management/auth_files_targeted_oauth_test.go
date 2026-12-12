@@ -20,7 +20,6 @@ import (
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -331,7 +330,6 @@ func TestStartOAuthV8TargetedSessionRegistrationAcrossBuiltinProviders(t *testin
 			reqBody, _ := json.Marshal(map[string]any{
 				"provider": tc.provider,
 				"name":     tc.fileName,
-				"verify":   true,
 			})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(string(reqBody)))
@@ -354,8 +352,8 @@ func TestStartOAuthV8TargetedSessionRegistrationAcrossBuiltinProviders(t *testin
 				t.Fatalf("%s: start response target_auth_id = %q, want %q (full response: %v)", tc.provider, gotTargetID, tc.fileName, startResp)
 			}
 			sessionTarget, okTarget := GetOAuthSessionTarget(state)
-			if !okTarget || sessionTarget.AuthID != tc.fileName || !sessionTarget.VerifyAfterLogin {
-				t.Fatalf("%s: GetOAuthSessionTarget(%q) = (%+v, %v), want AuthID=%q VerifyAfterLogin=true", tc.provider, state, sessionTarget, okTarget, tc.fileName)
+			if !okTarget || sessionTarget.AuthID != tc.fileName {
+				t.Fatalf("%s: GetOAuthSessionTarget(%q) = (%+v, %v), want AuthID=%q", tc.provider, state, sessionTarget, okTarget, tc.fileName)
 			}
 		})
 	}
@@ -960,99 +958,4 @@ func TestTargetedOAuthReloginReviewEdgeCasesAndVerification(t *testing.T) {
 		t.Fatalf("xai conflicting email status = %#v, want error", st)
 	}
 
-	// 4. Targeted completion with verify=true runs VerifyInference and reports verification fields.
-	agPath := filepath.Join(authDir, "ag-verify.json")
-	agMeta := map[string]any{
-		"type":          "antigravity",
-		"email":         "verify@x.test",
-		"access_token":  "old-ag",
-		"refresh_token": "old-ag-refresh",
-	}
-	rawAG, _ := json.Marshal(agMeta)
-	if errWrite := os.WriteFile(agPath, rawAG, 0o600); errWrite != nil {
-		t.Fatalf("write ag-verify.json: %v", errWrite)
-	}
-	agExec := &recordingRefreshVerifyExecutor{}
-	managerWithVerify := coreauth.NewManager(nil, nil, nil)
-	managerWithVerify.RegisterExecutor(agExec)
-	if _, errReg := managerWithVerify.Register(context.Background(), &coreauth.Auth{
-		ID:             "ag-verify.json",
-		FileName:       "ag-verify.json",
-		Provider:       "antigravity",
-		RequiresSignIn: true,
-		Metadata:       agMeta,
-		Attributes:     map[string]string{coreauth.AttributePath: agPath},
-	}); errReg != nil {
-		t.Fatalf("register ag-verify.json: %v", errReg)
-	}
-
-	agSvc := &targetedTestAntigravityOAuthService{
-		email:       "verify@x.test",
-		accessToken: "ag-verified-access",
-	}
-	origAG := newAntigravityOAuthService
-	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService { return agSvc }
-	t.Cleanup(func() { newAntigravityOAuthService = origAG })
-
-	hVerify := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, managerWithVerify)
-	routerVerify := gin.New()
-	routerVerify.POST("/v8/management/oauth/auth-url", hVerify.StartOAuthV8)
-	routerVerify.GET("/v8/management/oauth/status", hVerify.GetAuthStatus)
-
-	wVerifyStart := httptest.NewRecorder()
-	routerVerify.ServeHTTP(wVerifyStart, httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(`{"provider":"antigravity","name":"ag-verify.json","verify":true,"verify_model":"gemini-2.5-flash"}`)))
-	if wVerifyStart.Code != http.StatusOK {
-		t.Fatalf("antigravity verify StartOAuthV8 status = %d: %s", wVerifyStart.Code, wVerifyStart.Body.String())
-	}
-	var verifyStartBody struct{ State string }
-	_ = json.Unmarshal(wVerifyStart.Body.Bytes(), &verifyStartBody)
-	_, _ = WriteOAuthCallbackFileForPendingSession(authDir, "antigravity", verifyStartBody.State, "ag-code-verify", "")
-	verifyStatus := pollOAuthStatusUntilDone(t, routerVerify, verifyStartBody.State)
-	if verifyStatus["status"] != "ok" || verifyStatus["inference_verified"] != true || verifyStatus["recovery_stage"] != "inference_verified" {
-		t.Fatalf("antigravity verify status = %#v, want ok with inference_verified=true", verifyStatus)
-	}
-	if agExec.calls == 0 || agExec.lastModel != "gemini-2.5-flash" {
-		t.Fatalf("expected executor VerifyInference call with model gemini-2.5-flash, got calls=%d model=%q", agExec.calls, agExec.lastModel)
-	}
-}
-
-type recordingRefreshVerifyExecutor struct {
-	calls     int
-	lastModel string
-	err       error
-}
-
-func (e *recordingRefreshVerifyExecutor) Identifier() string { return "antigravity" }
-func (e *recordingRefreshVerifyExecutor) Execute(_ context.Context, _ *coreauth.Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	e.calls++
-	e.lastModel = req.Model
-	if e.err != nil {
-		return cliproxyexecutor.Response{}, e.err
-	}
-	return cliproxyexecutor.Response{Payload: []byte(`{"id":"resp_ok"}`)}, nil
-}
-func (e *recordingRefreshVerifyExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	e.calls++
-	e.lastModel = req.Model
-	if e.err != nil {
-		return nil, e.err
-	}
-	ch := make(chan cliproxyexecutor.StreamChunk, 1)
-	ch <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\"}\n\n")}
-	close(ch)
-	return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
-}
-func (e *recordingRefreshVerifyExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
-	return auth, nil
-}
-func (e *recordingRefreshVerifyExecutor) CountTokens(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	return cliproxyexecutor.Response{}, nil
-}
-func (e *recordingRefreshVerifyExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
-	return nil, nil
-}
-func (e *recordingRefreshVerifyExecutor) VerifyInference(_ context.Context, _ *coreauth.Auth, model string) error {
-	e.calls++
-	e.lastModel = model
-	return e.err
 }

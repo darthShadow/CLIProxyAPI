@@ -249,7 +249,7 @@ func TestClaudeAnthropicBetaOrder_Issue8842_Native21321Captures(t *testing.T) {
 			auth.ID = "oauth-8842-beta-" + uuid.NewString()
 			auth.Attributes["base_url"] = "https://api.anthropic.com"
 
-			payload := []byte(`{"model":"claude-opus-5-5","max_tokens":64` + tc.extraJSON + `,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=` + tc.entrypoint + `;"},{"type":"text","text":"` + tc.identity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello beta 8842"}],"metadata":{"user_id":"` + escapedUserID + `"}}`)
+			payload := []byte(`{"model":"claude-opus-5-5","max_tokens":64` + tc.extraJSON + `,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=` + tc.entrypoint + `;"},{"type":"text","text":"` + tc.identity + `","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hello beta 8842"}],"metadata":{"user_id":"` + escapedUserID + `"}}`)
 			incoming := http.Header{
 				"User-Agent":        {"claude-cli/2.1.321 (external, " + tc.entrypoint + ")"},
 				"Anthropic-Beta":    {tc.incomingBetas},

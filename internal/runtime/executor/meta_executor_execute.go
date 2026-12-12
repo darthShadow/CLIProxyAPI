@@ -139,23 +139,13 @@ func extractMetaPromptCacheRetention(source []byte) string {
 func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.Alt == "responses/compact" {
-		if opts.CompactionHooks != nil {
-			if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
-				return resp, compactionExpandError(errExpand)
-			}
-			baseModel := thinking.ParseSuffix(req.Model).ModelName
-			decision := helps.EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
-			if decision.Handled {
-				return e.executeMetaCompactionWithDecision(ctx, auth, req, opts, decision)
-			}
-		}
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
 	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
-		return e.executeMetaCompaction(ctx, auth, req, opts)
+		return cliproxyexecutor.Response{}, compactionSummaryNotSupportedError()
 	}
 
 	enriched, errAuth := e.ensureAuth(ctx, auth)
@@ -321,76 +311,6 @@ func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxye
 		return metaCompletedTranslation{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
 	return metaCompletedTranslation{}, statusErr{code: http.StatusRequestTimeout, msg: "meta stream error: stream disconnected before response.completed or response.incomplete"}
-}
-
-func (e *MetaExecutor) executeMetaCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	decision := helps.EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
-	return e.executeMetaCompactionWithDecision(ctx, auth, req, opts, decision)
-}
-
-func (e *MetaExecutor) executeMetaCompactionWithDecision(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) (cliproxyexecutor.Response, error) {
-	var resp cliproxyexecutor.Response
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
-		return resp, errReject
-	}
-	if helps.PluginCompactionHasTakeover(decision) {
-		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "meta", req, opts, baseModel, decision)
-	}
-	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
-	if errPrep != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
-	}
-	summaryReq := cliproxyexecutor.Request{
-		Model:    req.Model,
-		Payload:  summaryPayload,
-		Metadata: req.Metadata,
-	}
-	summaryOpts := opts
-	summaryOpts.Alt = ""
-	summaryOpts.Stream = false
-	summaryOpts.OriginalRequest = nil
-	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
-	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
-	summaryOpts.CompactionHooks = nil
-
-	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
-	if errSummary != nil {
-		return resp, errSummary
-	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, "meta", req.Model, baseModel, opts, decision, summaryResp.Payload)
-	if errBuild != nil {
-		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
-	}
-	return cliproxyexecutor.Response{
-		Payload: respPayload,
-		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
-	}, nil
-}
-
-func (e *MetaExecutor) executeMetaCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryResp, errSummary := e.executeMetaCompaction(ctx, auth, req, opts)
-	if errSummary != nil {
-		return nil, errSummary
-	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
-	if errChunks != nil {
-		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
-	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
 }
 
 func (e *MetaExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {

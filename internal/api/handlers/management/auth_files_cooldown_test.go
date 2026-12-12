@@ -1158,39 +1158,6 @@ func TestListAuthFiles_V8CodexTerminalRenewalRecoveryWorkflow_Issue5783(t *testi
 		t.Fatalf("expected adopted=false and adoption_error after unrelated credential replacement + refresh, got %#v", replacedAfterRotationStatus)
 	}
 
-	// 4) Opt-in post-login verification (verify=true on StartOAuthV8) sanitizes verification_error in GetAuthStatus.
-	exec.streamPayloads = nil
-	exec.streamErr = &coreauth.Error{
-		Code:       "rate_limit_exceeded",
-		Message:    "Quota error https://chatgpt.com/backend-api/codex?code=secret-postlogin-code&state=secret-postlogin-state Bearer secret-postlogin-bearer",
-		HTTPStatus: http.StatusTooManyRequests,
-	}
-	wVerifyOptIn := httptest.NewRecorder()
-	reqVerifyOptIn := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(`{"provider":"codex","name":"codex-a.json","verify":true,"verify_model":"gpt-5.5"}`))
-	reqVerifyOptIn.Header.Set("Content-Type", "application/json")
-	router.ServeHTTP(wVerifyOptIn, reqVerifyOptIn)
-	if wVerifyOptIn.Code != http.StatusOK {
-		t.Fatalf("StartOAuthV8 (verify=true) status = %d: %s", wVerifyOptIn.Code, wVerifyOptIn.Body.String())
-	}
-	var verifyOptInStartResp struct {
-		State string `json:"state"`
-	}
-	if errUnmarshal := json.Unmarshal(wVerifyOptIn.Body.Bytes(), &verifyOptInStartResp); errUnmarshal != nil {
-		t.Fatalf("unmarshal verifyOptInStartResp: %v", errUnmarshal)
-	}
-	optInStatus := pollOAuthStatusUntilDone(t, router, verifyOptInStartResp.State)
-	if optInStatus["status"] != "ok" || optInStatus["adopted"] != true || optInStatus["quota_blocked"] != true {
-		t.Fatalf("expected adopted=true quota_blocked=true after opt-in verify quota error, got %#v", optInStatus)
-	}
-	verifyErrText := fmt.Sprint(optInStatus["verification_error"])
-	if verifyErrText == "" {
-		t.Fatalf("expected sanitized verification_error in status response, got %#v", optInStatus)
-	}
-	for _, secret := range []string{"secret-postlogin-code", "secret-postlogin-state", "secret-postlogin-bearer", "https://chatgpt.com"} {
-		if strings.Contains(verifyErrText, secret) {
-			t.Fatalf("GetAuthStatus verification_error leaked secret %q: %s", secret, verifyErrText)
-		}
-	}
 }
 
 type targetedRecoveryTestCodexOAuthService struct {

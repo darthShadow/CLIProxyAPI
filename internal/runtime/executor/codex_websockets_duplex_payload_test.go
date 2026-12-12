@@ -232,6 +232,10 @@ func TestCodexDuplexPayloadInjectedAndFilteredInstructionsStayTurnScoped(t *test
 	}
 }
 
+// Fork: the proxy builds no compaction summary; a compaction_trigger gets one
+// 501 error frame (codex_websockets_duplex_guard_test.go), so this upstream
+// test of the local summary's instruction inheritance does not apply.
+/*
 func TestCodexDuplexPayloadCompactionInheritsUnconfiguredInstructions(t *testing.T) {
 	for _, parentType := range []string{"response.append", "response.create"} {
 		for _, compactInstructions := range []string{"", `,"instructions":"new"`} {
@@ -263,6 +267,7 @@ func TestCodexDuplexPayloadCompactionInheritsUnconfiguredInstructions(t *testing
 		}
 	}
 }
+*/
 
 func TestCodexDuplexPayloadDefaultInstructionsAcrossTurns(t *testing.T) {
 	for _, mode := range []string{"default", "default_raw"} {
@@ -292,18 +297,20 @@ func TestCodexDuplexPayloadDefaultInstructionsAcrossTurns(t *testing.T) {
 				turns: []string{`{"input":[]}`, `{"type":"response.steer","previous_response_id":"r0","input":"continue"}`, `{"type":"response.append","previous_response_id":"$previous","input":[]}`},
 				want:  map[int]string{0: "default instructions", 2: "default instructions"},
 			},
-			{
-				name:   "compaction",
-				turns:  []string{`{"input":[{"role":"user","content":"start"}]}`, `{"type":"response.create","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`, `{"type":"response.append","previous_response_id":"$previous","input":"continue"}`, `{"type":"response.append","input":[]}`},
-				compat: true,
-				want:   map[int]string{0: "default instructions", 2: "default instructions", 3: "default instructions"},
-			},
-			{
-				name:   "compaction_explicit_clear",
-				turns:  []string{`{"instructions":"initial instructions","input":[{"role":"user","content":"start"}]}`, `{"type":"response.create","instructions":"","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`, `{"type":"response.create","previous_response_id":"$previous","input":"continue"}`, `{"type":"response.append","input":[]}`},
-				compat: true,
-				want:   map[int]string{0: "initial instructions", 2: "", 3: ""},
-			},
+			// Fork: the two compaction cases need the local summary the proxy no
+			// longer builds; a compaction_trigger gets a 501 instead.
+			// {
+			// 	name:   "compaction",
+			// 	turns:  []string{`{"input":[{"role":"user","content":"start"}]}`, `{"type":"response.create","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`, `{"type":"response.append","previous_response_id":"$previous","input":"continue"}`, `{"type":"response.append","input":[]}`},
+			// 	compat: true,
+			// 	want:   map[int]string{0: "default instructions", 2: "default instructions", 3: "default instructions"},
+			// },
+			// {
+			// 	name:   "compaction_explicit_clear",
+			// 	turns:  []string{`{"instructions":"initial instructions","input":[{"role":"user","content":"start"}]}`, `{"type":"response.create","instructions":"","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`, `{"type":"response.create","previous_response_id":"$previous","input":"continue"}`, `{"type":"response.append","input":[]}`},
+			// 	compat: true,
+			// 	want:   map[int]string{0: "initial instructions", 2: "", 3: ""},
+			// },
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				rules := config.PayloadConfig{}

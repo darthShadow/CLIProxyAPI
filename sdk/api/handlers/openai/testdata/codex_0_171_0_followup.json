@@ -1,0 +1,89 @@
+{
+  "handshake": {
+    "User-Agent": "codex_exec/0.171.0 (Mac OS 27.2.1; arm64) xterm-256color (codex_exec; 0.171.0)",
+    "Originator": "codex_exec"
+  },
+  "request": {
+    "type": "response.create",
+    "model": "gpt-6.2-sol",
+    "stream": true,
+    "previous_response_id": "resp_first",
+    "input": [
+      {
+        "type": "custom_tool_call_output",
+        "id": "ctco_00000000-0000-4000-8000-000000000001",
+        "call_id": "call_recorder_1",
+        "output": [
+          {
+            "type": "input_text",
+            "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"
+          },
+          {
+            "type": "input_text",
+            "text": "{\"chunk_id\":\"aa1d9a\",\"wall_time_seconds\":0,\"exit_code\":71,\"original_token_count\":14,\"output\":\"sandbox-exec: sandbox_apply: Operation not permitted\\n\"}"
+          }
+        ]
+      }
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false,
+    "reasoning": {
+      "effort": "low",
+      "context": "all_turns"
+    },
+    "store": false,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "prompt_cache_key": "00000000-0000-4000-8000-000000000002",
+    "text": {
+      "verbosity": "low"
+    },
+    "client_metadata": {
+      "x-codex-window-id": "00000000-0000-4000-8000-000000000002:0",
+      "x-codex-ws-stream-request-start-ms": "1796131240220",
+      "turn_id": "00000000-0000-4000-8000-000000000003",
+      "root_turn_id": "00000000-0000-4000-8000-000000000003",
+      "session_id": "00000000-0000-4000-8000-000000000002",
+      "thread_id": "00000000-0000-4000-8000-000000000002",
+      "x-codex-turn-metadata": "{\"installation_id\":\"00000000-0000-4000-8000-000000000004\",\"session_id\":\"00000000-0000-4000-8000-000000000002\",\"thread_id\":\"00000000-0000-4000-8000-000000000002\",\"agent_name\":\"/root\",\"turn_id\":\"00000000-0000-4000-8000-000000000003\",\"window_id\":\"00000000-0000-4000-8000-000000000002:0\",\"window_number\":0,\"context_window_id\":\"00000000-0000-4000-8000-000000000005\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"00000000-0000-4000-8000-000000000003\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seatbelt\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":true,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1796131239993,\"analytics_enabled\":true,\"model\":\"gpt-6.2-sol\",\"reasoning_effort\":\"low\"}",
+      "x-codex-installation-id": "00000000-0000-4000-8000-000000000004",
+      "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+    }
+  },
+  "response_events": [
+    {
+      "response": {
+        "id": "resp_followup"
+      },
+      "type": "response.created"
+    },
+    {
+      "item": {
+        "call_id": "call_recorder_2",
+        "id": "ctc_recorder_2",
+        "input": "const r = await tools.exec_command({cmd: \"echo hi\"}); text(JSON.stringify(r));",
+        "name": "exec",
+        "type": "custom_tool_call"
+      },
+      "type": "response.output_item.done"
+    },
+    {
+      "response": {
+        "id": "resp_followup",
+        "usage": {
+          "input_tokens": 199990,
+          "input_tokens_details": {
+            "cached_tokens": 0
+          },
+          "output_tokens": 10,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 200000
+        }
+      },
+      "type": "response.completed"
+    }
+  ]
+}

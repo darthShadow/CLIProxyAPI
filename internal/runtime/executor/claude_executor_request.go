@@ -1921,6 +1921,7 @@ func applyClaudeHeadersWithDeviceProfile(
 			"X-Claude-Code-Request-Class",
 			"X-Claude-Code-Prompt-Id",
 			"X-Claude-Code-Sandy-Plover",
+			"X-Claude-1p-Request-Class",
 			"X-Claude-Code-Agent-Type",
 			"X-Claude-Code-Prev-Tool-Durations",
 			"X-Claude-Code-Compaction",
