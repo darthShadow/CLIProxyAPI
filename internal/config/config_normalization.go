@@ -311,6 +311,7 @@ func sanitizeRequestScopedErrorRules(rules []RequestScopedErrorRule) []RequestSc
 		}
 		clean = append(clean, RequestScopedErrorRule{
 			Status:      r.Status,
+			Scope:       strings.ToLower(strings.TrimSpace(r.Scope)),
 			Match:       match,
 			MatchRegexr: matchRegexr,
 			Action:      action,

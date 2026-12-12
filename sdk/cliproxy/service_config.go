@@ -63,6 +63,7 @@ type routingRuntimeState struct {
 	sessionAffinitySubagents      bool
 	sessionAffinityRebindOn       string
 	sessionAffinityRebindOnModels []string
+	sessionAffinityHold           bool
 }
 
 func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routingRuntimeState) bool {
@@ -70,7 +71,8 @@ func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routin
 		s.sessionAffinity == other.sessionAffinity &&
 		s.sessionAffinityTTL == other.sessionAffinityTTL &&
 		s.sessionAffinitySubagents == other.sessionAffinitySubagents &&
-		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn
+		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn &&
+		s.sessionAffinityHold == other.sessionAffinityHold
 }
 
 func (s routingRuntimeState) equal(other routingRuntimeState) bool {
@@ -94,6 +96,8 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		state.strategy = "weighted-round-robin"
 	case "fill-first", "fillfirst", "ff":
 		state.strategy = "fill-first"
+	case "soonest-reset", "soonestreset", "sr":
+		state.strategy = "soonest-reset"
 	}
 	state.sessionAffinity = cfg.Routing.SessionAffinity
 	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
@@ -116,6 +120,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		}
 		state.sessionAffinityRebindOnModels = coreauth.NormalizeSessionAffinityRebindOnModels(cfg.Routing.SessionAffinityRebindOnModels)
 	}
+	state.sessionAffinityHold = state.sessionAffinity && cfg.Routing.SessionAffinityHold
 	return state
 }
 
@@ -134,6 +139,8 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 		}
 	case "fill-first":
 		selector = &coreauth.FillFirstSelector{}
+	case "soonest-reset":
+		selector = &coreauth.SoonestResetSelector{}
 	default:
 		selector = &coreauth.RoundRobinSelector{}
 	}
@@ -145,6 +152,7 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 			SubagentAffinity: &subagents,
 			RebindOn:         state.sessionAffinityRebindOn,
 			RebindOnModels:   state.sessionAffinityRebindOnModels,
+			Hold:             state.sessionAffinityHold,
 		})
 	}
 	return selector

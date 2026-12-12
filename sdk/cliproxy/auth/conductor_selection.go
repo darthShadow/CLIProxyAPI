@@ -2740,7 +2740,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	if len(candidates) > 0 {
 		available, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, provider, model, now, schedulerAcross, opts.Headers)
 		if errAvailable != nil && !canInspectUnavailableAffinity {
+			errAvailable = heldSessionErrorForUnavailablePool(selector, provider, selectionArgForSelector(selector, model), opts, candidates, errAvailable)
 			m.mu.RUnlock()
+			errAvailable = m.heldSessionRetryAfter(errAvailable, model, time.Now())
 			m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errAvailable)
 			return nil, nil, errAvailable
 		}
@@ -2755,6 +2757,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		accountingAuths = fullAvailable
 	}
 	affinitySnapshots := cloneAuthSlice(affinityCandidates)
+	move := m.heldSessionMoveLocked(selector, candidates, now)
 	m.mu.RUnlock()
 
 	var (
@@ -2806,6 +2809,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
+		selectorCtx = withHeldSessionMove(selectorCtx, move.confirmHints(ctx, opts))
 		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {
@@ -2815,6 +2819,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 					errPick = &Error{Code: "auth_not_found", Message: "no auth available"}
 				}
 			}
+			errPick = m.heldSessionRetryAfter(errPick, model, time.Now())
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
 			}
@@ -3260,7 +3265,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	if len(candidates) > 0 {
 		available, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, now, schedulerAcross, opts.Headers)
 		if errAvailable != nil && !canInspectUnavailableAffinity {
+			errAvailable = heldSessionErrorForUnavailablePool(selector, "mixed", selectionArgForSelector(selector, model), opts, candidates, errAvailable)
 			m.mu.RUnlock()
+			errAvailable = m.heldSessionRetryAfter(errAvailable, model, time.Now())
 			m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
 			return nil, nil, "", errAvailable
 		}
@@ -3275,6 +3282,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		accountingAuths = fullAvailable
 	}
 	affinitySnapshots := cloneAuthSlice(affinityCandidates)
+	move := m.heldSessionMoveLocked(selector, candidates, now)
 	m.mu.RUnlock()
 
 	var (
@@ -3344,6 +3352,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
 			}
 		}
+		selectorCtx = withHeldSessionMove(selectorCtx, move.confirmHints(ctx, opts))
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {
@@ -3353,6 +3362,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 					errPick = &Error{Code: "auth_not_found", Message: "no auth available"}
 				}
 			}
+			errPick = m.heldSessionRetryAfter(errPick, model, time.Now())
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
 			}
@@ -3717,6 +3727,11 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 		}
 		var existing *poolCooldownTerminalError
 		if errors.As(lastErr, &existing) && existing != nil {
+			return lastErr
+		}
+		// A held-session refusal names the bound credential's own reset; the pool's
+		// earliest reset never replaces it.
+		if isHeldSessionRefusal(lastErr) {
 			return lastErr
 		}
 		deadline, hasUnblocked, ok := m.earliestPoolCooldownForModelAt(ctx, providers, model, opts, now)

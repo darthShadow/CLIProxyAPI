@@ -24,6 +24,11 @@ type RequestScopedErrorRule struct {
 	MatchRegexr []string `yaml:"match-regexr,omitempty" json:"match-regexr,omitempty"`
 	// Action specifies the handling behavior: "stop", "stop-and-cooldown", "continue", "continue-and-cooldown".
 	Action string `yaml:"action,omitempty" json:"action,omitempty"`
+	// Scope narrows the rule by the executor's own classification of the error:
+	// "credential" matches only credential-scoped errors (a Claude unified
+	// 5-hour or weekly rejection, a Codex usage_limit_reached), "model" matches
+	// only the others (a per-minute throttle). Empty matches both.
+	Scope string `yaml:"scope,omitempty" json:"scope,omitempty"`
 }
 
 // PluginsConfig holds dynamic plugin system settings.
@@ -855,6 +860,10 @@ type RoutingConfig struct {
 	// Matching ignores case and thinking suffixes (e.g. "claude-fable-5-2(high)" matches
 	// "claude-fable-5-2"). Empty by default. Ignored when SessionAffinity is false.
 	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+	// SessionAffinityHold keeps a bound session on its credential;
+	// SessionAffinityConfig.Hold in sdk/cliproxy/auth states when such a session
+	// moves or gets an error. Ignored when SessionAffinity is false.
+	SessionAffinityHold bool `yaml:"session-affinity-hold,omitempty" json:"session-affinity-hold,omitempty"`
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.

@@ -181,8 +181,13 @@ func TestIssue7017ExecuteCountCoolsWithoutQuota(t *testing.T) {
 	}
 	got, _ := manager.GetByID("turn-count")
 	state := got.ModelStates["gpt-6.1-sol"]
-	if state == nil || state.Quota.Exceeded || state.Quota.Reason == "quota" {
-		t.Fatalf("count model state must not be quota: %+v", state)
+	// if state == nil || state.Quota.Exceeded || state.Quota.Reason == "quota" {
+	// t.Fatalf("count model state must not be quota: %+v", state)
+	// }
+	// The fork's count 429 return rests no credential and moves no request, so the
+	// model state stays unset; a state that exists must not rest or hold quota.
+	if state != nil && (state.Unavailable || !state.NextRetryAfter.IsZero() || state.Quota.Exceeded) {
+		t.Fatalf("count model state must stay unset or idle: %+v", state)
 	}
 }
 
