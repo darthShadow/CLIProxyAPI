@@ -105,6 +105,8 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 	defer cancel()
 
 	s.startModelCatalogUpdaters(ctx)
+	// Fork: startup only arms the updater; the first version read starts it.
+	_ = misc.AntigravityLatestVersion()
 	waitRefresh("initial direct startup")
 
 	if manifestProxied.Load() {
