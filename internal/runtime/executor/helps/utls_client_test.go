@@ -23,6 +23,7 @@ import (
 	tls "github.com/refraction-networking/utls"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"golang.org/x/net/proxy"
 )
 
 type utlsClientRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -324,6 +325,26 @@ func TestClaudeCodeTLSKeySharesUseIndependentX25519Keys(t *testing.T) {
 	}
 	if bytes.Equal(hybrid[1184:], classical) {
 		t.Fatal("X25519MLKEM768 and X25519 key shares reuse one X25519 key")
+	}
+}
+
+func TestClaudeCodeTransportKeepsIdleConnections(t *testing.T) {
+	transport := newClaudeCodeRoundTripperForDialerAndRoots(proxy.Direct, nil)
+	if got := transport.MaxIdleConnsPerHost; got != 8 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 8", got)
+	}
+	if got := transport.IdleConnTimeout; got != 90*time.Second {
+		t.Errorf("IdleConnTimeout = %s, want 90s", got)
+	}
+}
+
+func TestUtlsHTTP2TransportPingsIdleConnections(t *testing.T) {
+	transport := newUtlsHTTP2Transport()
+	if transport.ReadIdleTimeout != 15*time.Second {
+		t.Errorf("ReadIdleTimeout = %s, want 15s", transport.ReadIdleTimeout)
+	}
+	if transport.PingTimeout != 15*time.Second {
+		t.Errorf("PingTimeout = %s, want 15s", transport.PingTimeout)
 	}
 }
 
