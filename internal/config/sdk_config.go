@@ -361,6 +361,12 @@ func parseCodexWebSearchResultCacheTTL(raw string) (time.Duration, error) {
 type ClaudeCodeConfig struct {
 	// DisableCloakingModelList disables model ID cloaking in Anthropic model list responses.
 	DisableCloakingModelList bool `yaml:"disable-cloaking-model-list" json:"disable-cloaking-model-list"`
+
+	// ForwardUnconfirmedAsSent sends a Claude Messages, count_tokens, or raw
+	// HttpRequest call that is not confirmed as native Claude Code upstream as
+	// sent: only the credential changes. When false, upstream's path runs for
+	// those requests.
+	ForwardUnconfirmedAsSent bool `yaml:"forward-unconfirmed-as-sent" json:"forward-unconfirmed-as-sent"`
 }
 
 // StreamingConfig holds server streaming behavior configuration.

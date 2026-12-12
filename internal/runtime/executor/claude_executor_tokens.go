@@ -24,6 +24,17 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	if baseURL == "" {
 		baseURL = "https://api.anthropic.com"
 	}
+	// An unconfirmed request goes upstream as sent before either count path, so
+	// the local estimate for custom origins (W's delegate) forwards it too.
+	if e.cfg != nil && e.cfg.ClaudeCode.ForwardUnconfirmedAsSent && opts.SourceFormat == sdktranslator.FormatClaude {
+		countPayload := req.Payload
+		if len(opts.OriginalRequest) > 0 {
+			countPayload = opts.OriginalRequest
+		}
+		if countHeaders, countDetection := detectIncomingClaudeCodeRequest(ctx, opts.Headers, countPayload, true, e.cfg); !countDetection.Confirmed {
+			return e.countClaudeAsSent(ctx, auth, countPayload, countHeaders)
+		}
+	}
 	// Only Anthropic's first-party origin has the measured native count_tokens
 	// contract. Every custom/third-party base URL keeps local estimation,
 	// regardless of whether the credential is OAuth or an API key.
@@ -71,7 +82,8 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 		rebuildMidSystemMessagesToTopLevelDoc(doc)
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
-	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
+	// sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
+	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, false, helps.APIKeyModelIsCompat(req))
 	applyClaudePreservedThinkingBindingDoc(doc)
 	stripPromptCacheOptionsDoc(doc)
 	finalize := helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts)
@@ -192,9 +204,17 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	}
 	doc := ojson.NewDoc(body)
 	helps.SetStringIfDifferentDoc(doc, "model", upstreamModel)
-	helps.NormalizeClaudeToolChoiceDoc(e.upstreamRequestLogProvider(), upstreamModel, doc)
-	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); errThinking != nil {
-		return cliproxyexecutor.Response{}, errThinking
+	// A confirmed client keeps its own tool_choice.
+	// helps.NormalizeClaudeToolChoiceDoc(e.upstreamRequestLogProvider(), upstreamModel, doc)
+	if !confirmedClaudeCode {
+		helps.NormalizeClaudeToolChoiceDoc(e.upstreamRequestLogProvider(), upstreamModel, doc)
+	}
+	// A confirmed client keeps its own thinking field.
+	// if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); errThinking != nil {
+	if !confirmedClaudeCode {
+		if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); errThinking != nil {
+			return cliproxyexecutor.Response{}, errThinking
+		}
 	}
 	helps.RestoreClaudeWebSearchResultsContextDoc(ctx, doc, webSearchSessionKey, webSearchTTL)
 	if rebuildMidSystemMessageEnabled(e.cfg, auth) {
@@ -236,8 +256,13 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 		prepareClaudeOAuthToolNamesForUpstreamDoc(doc, mcpAliases)
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
-	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
-	applyClaudePreservedThinkingBindingDoc(doc)
+	// sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
+	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, confirmedClaudeCode, helps.APIKeyModelIsCompat(req))
+	// A confirmed client keeps its own thinking field.
+	// applyClaudePreservedThinkingBindingDoc(doc)
+	if !confirmedClaudeCode {
+		applyClaudePreservedThinkingBindingDoc(doc)
+	}
 	// Two different reasons converge on the same deletions, and they must stay
 	// separable.
 	//
@@ -321,6 +346,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 		}
 		b, readErr := io.ReadAll(errBody)
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
+		helps.NoteClaudeGzipRejection(httpReq, resp.StatusCode, resp.Header, b)
 		if readErr != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, readErr)
 			msg := fmt.Sprintf("failed to read error response body: %v", readErr)
@@ -331,6 +357,9 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 		}
 		if errClose := errBody.Close(); errClose != nil {
 			log.Errorf("response body close error: %v", errClose)
+		}
+		if billingPassthroughStatus(resp.StatusCode) {
+			return cliproxyexecutor.Response{}, newClaudeFastDirectResponseError(resp, b)
 		}
 		return cliproxyexecutor.Response{}, classifyClaudeUpstreamErrorWithCooling(resp.StatusCode, resp.Header, b, e.modelLevelCooling())
 	}

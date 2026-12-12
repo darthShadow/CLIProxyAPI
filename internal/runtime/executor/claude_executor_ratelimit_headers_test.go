@@ -51,6 +51,7 @@ func TestClaudeRateLimitError_HeadersFiltersToAnthropicRatelimit(t *testing.T) {
 			"Anthropic-Ratelimit-Unified-5h-Status":      []string{"rejected"},
 			"Anthropic-Ratelimit-Unified-5h-Utilization": []string{"1.00"},
 			"Anthropic-Ratelimit-Unified-5h-Reset":       []string{"1776000000"},
+			"Retry-After":                                []string{"120"},
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("Headers() = %#v, want %#v", got, want)
@@ -82,20 +83,20 @@ func TestClaudeRateLimitError_HeadersFiltersToAnthropicRatelimit(t *testing.T) {
 			t.Fatalf("expected %T to implement Headers() http.Header", errClassified)
 		}
 		got := carrier.Headers()
-		if len(got) != 2 {
-			t.Fatalf("Headers() = %#v, want 2 anthropic-ratelimit-* entries", got)
+		if len(got) != 3 {
+			t.Fatalf("Headers() = %#v, want 2 anthropic-ratelimit-* entries and Retry-After", got)
 		}
 		if v := got.Get("Anthropic-Ratelimit-Unified-5h-Utilization"); v != "0.42" {
 			t.Fatalf("Anthropic-Ratelimit-Unified-5h-Utilization = %q, want 0.42", v)
 		}
-		if v := got.Get("Retry-After"); v != "" {
-			t.Fatalf("Retry-After leaked via Headers(): %q", v)
+		if v := got.Get("Retry-After"); v != "30" {
+			t.Fatalf("Retry-After = %q, want 30", v)
 		}
 	})
 
 	t.Run("nil headers when no anthropic-ratelimit headers exist", func(t *testing.T) {
 		headers := http.Header{
-			"Retry-After":                       []string{"30"},
+			"Set-Cookie":                        []string{"session=secret"},
 			"Anthropic-Ratelimit-Unified-Empty": []string{},
 		}
 
@@ -211,8 +212,8 @@ func TestClaudeExecutor_AuthManager_429ExposesRatelimitHeaders(t *testing.T) {
 			if v := got.Get("Set-Cookie"); v != "" {
 				t.Fatalf("Set-Cookie leaked through Headers(): %q", v)
 			}
-			if v := got.Get("Retry-After"); v != "" {
-				t.Fatalf("Retry-After leaked through Headers(): %q", v)
+			if v := got.Get("Retry-After"); v != "120" {
+				t.Fatalf("Retry-After = %q, want 120", v)
 			}
 		})
 	}

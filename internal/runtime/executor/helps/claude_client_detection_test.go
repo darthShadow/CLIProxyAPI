@@ -97,8 +97,12 @@ func TestDetectClaudeCodeRequestAcceptsConfiguredMeasuredBaseline(t *testing.T) 
 	headers := confirmedClaudeCodeHeaders()
 	headers.Set("User-Agent", "claude-cli/2.2.0 (external, cli)")
 	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
-	if detection := DetectClaudeCodeRequest(headers, payload, false); detection.Confirmed {
-		t.Fatalf("default detection = %#v, want unconfigured 2.2.0 rejected", detection)
+	// design.rev.md section 4.2 (newly admitted): a 2.2.0 main turn is above the 2.1.321 default floor and is admitted.
+	// if detection := DetectClaudeCodeRequest(headers, payload, false); detection.Confirmed {
+	// t.Fatalf("default detection = %#v, want unconfigured 2.2.0 rejected", detection)
+	// }
+	if detection := DetectClaudeCodeRequest(headers, payload, false); !detection.Confirmed {
+		t.Fatalf("default detection = %#v, want 2.2.0 admitted above the default floor", detection)
 	}
 
 	cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
@@ -142,10 +146,13 @@ func TestDetectClaudeCodeRequestClassifiesEntrypoints(t *testing.T) {
 		native          bool
 	}{
 		{name: "cli", userAgent: "claude-cli/2.1.321 (external, cli)", entrypoint: "cli", subclient: "claude-code-cli", native: true},
+		{name: "shadow-code", userAgent: "claude-cli/2.1.321 (external, shadow-code)", entrypoint: "shadow-code", subclient: "claude-code-shadow", native: true},
+		{name: "t3-code-agent-sdk", userAgent: "claude-cli/2.1.321 (external, t3-code, agent-sdk/0.3.290)", entrypoint: "t3-code", subclient: "claude-code-t3", agentSDKVersion: "0.3.290", native: true},
 		{name: "vscode-agent-sdk", userAgent: "claude-cli/2.1.321 (external, claude-vscode, agent-sdk/0.3.220)", entrypoint: "claude-vscode", subclient: "claude-code-vscode", agentSDKVersion: "0.3.220", native: true},
 		{name: "sdk-cli", userAgent: "claude-cli/2.1.321 (external, sdk-cli)", entrypoint: "sdk-cli", subclient: "claude-code-cli-sdk", native: true},
 		{name: "sdk-ts", userAgent: "claude-cli/2.1.321 (external, sdk-ts, agent-sdk/0.3.220)", entrypoint: "sdk-ts", subclient: "claude-code-sdk-ts", agentSDKVersion: "0.3.220", native: true},
-		{name: "sdk-py", userAgent: "claude-cli/2.1.321 (external, sdk-py, agent-sdk/0.1.0)", entrypoint: "sdk-py", subclient: "claude-code-sdk-py", agentSDKVersion: "0.1.0"},
+		// {name: "sdk-py", userAgent: "claude-cli/2.1.321 (external, sdk-py, agent-sdk/0.1.0)", entrypoint: "sdk-py", subclient: "claude-code-sdk-py", agentSDKVersion: "0.1.0"},
+		{name: "sdk-py", userAgent: "claude-cli/2.1.321 (external, sdk-py, agent-sdk/0.1.0)", entrypoint: "sdk-py", subclient: "claude-code-sdk-py", agentSDKVersion: "0.1.0", native: true},
 		{name: "desktop", userAgent: "claude-cli/2.1.321 (external, claude-desktop)", entrypoint: "claude-desktop", subclient: "claude-desktop"},
 		{name: "desktop-third-party-inference", userAgent: "claude-cli/2.1.321 (external, claude-desktop-3p)", entrypoint: "claude-desktop-3p", subclient: "claude-desktop-3p"},
 		{name: "remote", userAgent: "claude-cli/2.1.321 (external, remote)", entrypoint: "remote", subclient: "claude-remote"},
@@ -155,7 +162,8 @@ func TestDetectClaudeCodeRequestClassifiesEntrypoints(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			headers := confirmedClaudeCodeHeaders()
 			headers.Set("User-Agent", test.userAgent)
-			detection := DetectClaudeCodeRequest(headers, payload, false)
+			// detection := DetectClaudeCodeRequest(headers, payload, false)
+			detection := DetectClaudeCodeRequest(headers, payload, false, &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{NativeEntrypoints: []string{"sdk-py", "t3-code", "shadow-code"}}})
 			if !detection.StrongSignals {
 				t.Fatalf("detection = %#v, want all CCH strong signals", detection)
 			}
@@ -240,6 +248,40 @@ func TestDetectClaudeCodeRequestRecognizesMeasuredHaikuHelpers(t *testing.T) {
 				t.Fatalf("claude-code beta signal = true, want helper profile to remain separate: %#v", detection)
 			}
 		})
+	}
+}
+
+func TestDetectClaudeCodeRequestRecognizesCustomLabelHelpers(t *testing.T) {
+	for _, label := range []string{"shadow-code", "t3-code"} {
+		for _, test := range []struct {
+			name    string
+			beta    string
+			payload []byte
+		}{
+			{name: "minimal", beta: claudeCodeHelperBetaProfile(true), payload: measuredClaudeCodeMinimalHelperPayload()},
+			{name: "structured", beta: claudeCodeHelperBetaProfile(true, "structured-outputs-2025-12-15"), payload: []byte(strings.Replace(string(measuredClaudeCodeStructuredHelperPayload()), "cc_entrypoint=cli", "cc_entrypoint="+label, 1))},
+			{name: "title 2.1.280", beta: claudeCodeHelperBetaProfile(true, "structured-outputs-2025-12-15", "server-side-fallback-2026-06-01", "fallback-credit-2026-06-01", "cache-diagnosis-2026-04-07"), payload: measuredClaudeCodeTitle280HelperPayload()},
+		} {
+			t.Run(label+"/"+test.name, func(t *testing.T) {
+				headers := measuredClaudeCodeHelperHeaders(test.beta)
+				headers.Set("User-Agent", strings.Replace(headers.Get("User-Agent"), "(external, cli)", "(external, "+label+")", 1))
+				// A custom label is native only when native-entrypoints lists it.
+				detection := DetectClaudeCodeRequest(headers, test.payload, false, &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{NativeEntrypoints: []string{label}}})
+				if test.name != "minimal" {
+					// design.rev.md section 4.1 (not confirmed) and rev Q1: a labelled helper with a billing block, or with no Claude Code identity in block 0, stays unconfirmed ("Block-0 identity only").
+					if detection.Confirmed || detection.HelperProfile || detection.Entrypoint != label {
+						t.Fatalf("detection = %#v, want refused by the identity rule with entrypoint %q", detection, label)
+					}
+					return
+				}
+				if !detection.Confirmed || !detection.StrongSignals || !detection.NativeClient || !detection.HelperProfile {
+					t.Fatalf("detection = %#v, want confirmed custom label helper", detection)
+				}
+				if detection.BetasPresent || detection.Entrypoint != label {
+					t.Fatalf("detection = %#v, want no Claude Code beta and entrypoint %q", detection, label)
+				}
+			})
+		}
 	}
 }
 
@@ -384,6 +426,15 @@ func TestDetectClaudeCodeRequestRejectsNearMissHaikuHelpers(t *testing.T) {
 			countTokens: true,
 		},
 	}
+	// admitted names the design.rev.md row that admits a near miss; a name absent here is not confirmed.
+	admitted := map[string]string{
+		"unexpected beta profile":    "section 4.2: helper with betas added, removed, or reordered",
+		"wrong compression profile":  "section 1.4 transport row: Accept-Encoding is not checked",
+		"invalid request id":         "section 1.4 transport row: X-Client-Request-Id is not checked",
+		"unexpected async mode":      "section 1.4 transport row: X-Stainless-Async is not checked",
+		"wrong helper model":         "section 4.2: helper with another model (probe exception: any model passes)",
+		"cache marker content shape": "section 4.2: helper with another body shape; upstream judges the body",
+	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			headers := measuredClaudeCodeHelperHeaders(claudeCodeHelperBetaProfile(true))
@@ -391,8 +442,26 @@ func TestDetectClaudeCodeRequestRejectsNearMissHaikuHelpers(t *testing.T) {
 				test.mutate(headers)
 			}
 			detection := DetectClaudeCodeRequest(headers, []byte(test.payload), test.countTokens)
+			if why, ok := admitted[test.name]; ok {
+				if !detection.Confirmed || !detection.HelperProfile {
+					t.Fatalf("detection = %#v, want helper admitted by the envelope (%s)", detection, why)
+				}
+				return
+			}
 			if detection.Confirmed || detection.HelperProfile {
 				t.Fatalf("detection = %#v, want helper near miss rejected", detection)
+			}
+		})
+	}
+}
+
+// The baseline is a floor: a version above it passes the four native signals.
+func TestDetectClaudeCodeRequestAdmitsVersionsAboveTheFloor(t *testing.T) {
+	for _, userAgent := range []string{"claude-cli/2.2.0 (external, cli)", "claude-cli/999.0.0 (external, cli)"} {
+		t.Run(userAgent, func(t *testing.T) {
+			headers := http.Header{"User-Agent": {userAgent}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}
+			if detection := DetectClaudeCodeRequest(headers, claudeCodeDetectionPayload(validClaudeCodeMetadataUserID), false); !detection.Confirmed {
+				t.Fatalf("detection = %#v, want a version above the floor confirmed", detection)
 			}
 		})
 	}
@@ -410,8 +479,8 @@ func TestDetectClaudeCodeRequestRejectsMalformedNativeSignals(t *testing.T) {
 		{name: "invalid session", headers: confirmedClaudeCodeHeaders(), userID: `{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"","session_id":"session"}`},
 		{name: "malformed user agent", headers: http.Header{"User-Agent": {"claude-cli/not-a-version (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
 		{name: "older patch user agent", headers: http.Header{"User-Agent": {"claude-cli/2.1.257 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
-		{name: "unmeasured next-minor user agent", headers: http.Header{"User-Agent": {"claude-cli/2.2.0 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
-		{name: "implausible future user agent", headers: http.Header{"User-Agent": {"claude-cli/999.0.0 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
+		// {name: "unmeasured next-minor user agent", headers: http.Header{"User-Agent": {"claude-cli/2.2.0 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
+		// {name: "implausible future user agent", headers: http.Header{"User-Agent": {"claude-cli/999.0.0 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
 		{name: "unrelated beta", headers: http.Header{"User-Agent": {"claude-cli/2.1.321 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"anything"}}, userID: validClaudeCodeMetadataUserID},
 	}
 	for _, test := range tests {
@@ -454,8 +523,12 @@ func TestDetectClaudeCodeRequestRejectsHelperIdentityWithUnknownKeys(t *testing.
 		payload,
 		false,
 	)
-	if detection.HelperProfile {
-		t.Fatalf("detection = %#v, want an unknown identity key to disqualify the helper profile", detection)
+	// design.rev.md section 4.2 (newly admitted): a helper with extra user_id keys is admitted; the envelope reads only the session binding.
+	// if detection.HelperProfile {
+	// t.Fatalf("detection = %#v, want an unknown identity key to disqualify the helper profile", detection)
+	// }
+	if !detection.Confirmed || !detection.HelperProfile {
+		t.Fatalf("detection = %#v, want an extra identity key admitted by the envelope", detection)
 	}
 }
 
@@ -510,8 +583,12 @@ func TestDetectClaudeCodeRequestRejectsHelperWithForeignSoftwareTuple(t *testing
 			headers.Set(name, value)
 
 			detection := DetectClaudeCodeRequest(headers, measuredClaudeCodeMinimalHelperPayload(), false)
-			if detection.HelperProfile {
-				t.Fatalf("detection = %#v, want a foreign %s to disqualify the helper profile", detection, name)
+			// design.rev.md section 1.4 transport row ("any software version against the baseline" is not checked) and section 4.2: a helper with another software tuple is admitted.
+			// if detection.HelperProfile {
+			// t.Fatalf("detection = %#v, want a foreign %s to disqualify the helper profile", detection, name)
+			// }
+			if !detection.Confirmed || !detection.HelperProfile {
+				t.Fatalf("detection = %#v, want a foreign %s admitted by the envelope", detection, name)
 			}
 		})
 	}
@@ -584,16 +661,26 @@ func TestMeasuredHelperProfileIgnoresConfiguredStainlessTimeout(t *testing.T) {
 	t.Run("foreign timeout stays rejected", func(t *testing.T) {
 		foreign := measuredClaudeCodeHelperHeaders(claudeCodeHelperBetaProfile(true))
 		foreign.Set("X-Stainless-Timeout", "900")
-		if detection := DetectClaudeCodeRequest(foreign, payload, false, withTimeout("900")); detection.HelperProfile {
-			t.Fatalf("detection = %#v, want a non-measured timeout to disqualify the helper profile", detection)
+		// design.rev.md section 4.2 (newly admitted): a helper with another timeout is admitted; the envelope needs the header present, not equal to the measured value.
+		// if detection := DetectClaudeCodeRequest(foreign, payload, false, withTimeout("900")); detection.HelperProfile {
+		// t.Fatalf("detection = %#v, want a non-measured timeout to disqualify the helper profile", detection)
+		// }
+		if detection := DetectClaudeCodeRequest(foreign, payload, false, withTimeout("900")); !detection.Confirmed || !detection.HelperProfile {
+			t.Fatalf("detection = %#v, want a non-measured timeout admitted by the envelope", detection)
 		}
 	})
 }
 
-func TestDetectClaudeCodeRequestRecognizesAgentSDKHaiku55Helpers(t *testing.T) {
+func measuredClaudeCodeAgentSDKHaiku55TitleFixture() (string, []byte) {
 	encodedUserID, _ := json.Marshal(validClaudeCodeMetadataUserID)
 	titleBetas := "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,effort-2025-11-24,structured-outputs-2025-12-15,extended-cache-ttl-2025-04-11"
 	titlePayload := []byte(`{"max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"name session"}]}],"metadata":{"user_id":` + string(encodedUserID) + `},"model":"claude-haiku-5-5","output_config":{"effort":"medium","format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}}},"stream":true,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.304.c80; cc_entrypoint=sdk-ts"},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."},{"type":"text","text":"You are naming a coding session so the user can pick it out of a long list of sessions."}],"tools":[]}`)
+	return titleBetas, titlePayload
+}
+
+func TestDetectClaudeCodeRequestRecognizesAgentSDKHaiku55Helpers(t *testing.T) {
+	encodedUserID, _ := json.Marshal(validClaudeCodeMetadataUserID)
+	titleBetas, titlePayload := measuredClaudeCodeAgentSDKHaiku55TitleFixture()
 
 	webSearchBetas := "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,effort-2025-11-24,dangerous-tool-use-2026-09-03,extended-cache-ttl-2025-04-11"
 	webSearchPayload := []byte(`{"max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"search query"}]}],"metadata":{"user_id":` + string(encodedUserID) + `},"model":"claude-haiku-5-5","output_config":{"effort":"medium"},"stream":true,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.304.2e0; cc_entrypoint=sdk-ts"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."},{"type":"text","text":"Perform web search."}],"tool_choice":{"type":"auto"},"tools":[{"type":"web_search_20250305","name":"web_search"}]}`)
@@ -613,10 +700,12 @@ func TestDetectClaudeCodeRequestRecognizesAgentSDKHaiku55Helpers(t *testing.T) {
 			name:       "configured t3-code title helper",
 			userAgent:  "claude-cli/2.1.357 (external, t3-code, agent-sdk/0.3.276)",
 			entrypoint: "t3-code",
-			subclient:  "claude-code-t3-code",
+			subclient:  "claude-code-t3",
 			betas:      titleBetas,
 			payload:    []byte(strings.Replace(string(titlePayload), "cc_entrypoint=sdk-ts", "cc_entrypoint=t3-code", 1)),
 			cfg:        &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{NativeEntrypoints: []string{"t3-code"}}},
+			// sub-plan 01 point 3: the fork keeps the subclient name claude-code-t3 for t3-code.
+			// subclient:  "claude-code-t3-code",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -653,6 +742,26 @@ func TestDetectClaudeCodeRequestRecognizesAgentSDKHaiku55Helpers(t *testing.T) {
 	}
 }
 
+// The custom CLAUDE_CODE_ENTRYPOINT labels are native only through
+// claude-header-defaults.native-entrypoints. Their usage names stay built in.
+func TestDetectClaudeCodeRequestCustomLabelsAreNativeOnlyWhenListed(t *testing.T) {
+	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
+	for label, subclient := range map[string]string{"shadow-code": "claude-code-shadow", "t3-code": "claude-code-t3"} {
+		t.Run(label, func(t *testing.T) {
+			headers := confirmedClaudeCodeHeaders()
+			headers.Set("User-Agent", "claude-cli/2.1.321 (external, "+label+")")
+			unlisted := DetectClaudeCodeRequest(headers, payload, false, &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{NativeEntrypoints: []string{"sdk-py"}}})
+			if unlisted.Confirmed || unlisted.NativeClient || unlisted.Subclient != subclient {
+				t.Fatalf("unlisted detection = %#v, want unconfirmed with subclient %q", unlisted, subclient)
+			}
+			listed := DetectClaudeCodeRequest(headers, payload, false, &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{NativeEntrypoints: []string{label}}})
+			if !listed.Confirmed || !listed.NativeClient || listed.Subclient != subclient {
+				t.Fatalf("listed detection = %#v, want confirmed native with subclient %q", listed, subclient)
+			}
+		})
+	}
+}
+
 func TestDetectClaudeCodeRequestAcceptsConfiguredNativeEntrypoints(t *testing.T) {
 	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
 	headers := confirmedClaudeCodeHeaders()
@@ -671,8 +780,12 @@ func TestDetectClaudeCodeRequestAcceptsConfiguredNativeEntrypoints(t *testing.T)
 	if !detection.Confirmed || !detection.StrongSignals || !detection.NativeClient {
 		t.Fatalf("configured detection = %#v, want confirmed native client", detection)
 	}
-	if detection.Entrypoint != "t3-code" || detection.Subclient != "claude-code-t3-code" || detection.AgentSDKVersion != "0.3.276" {
-		t.Fatalf("configured detection identity = %#v, want t3-code / claude-code-t3-code / 0.3.276", detection)
+	// sub-plan 01 point 3: the fork keeps the subclient name claude-code-t3 for t3-code.
+	// if detection.Entrypoint != "t3-code" || detection.Subclient != "claude-code-t3-code" || detection.AgentSDKVersion != "0.3.276" {
+	// t.Fatalf("configured detection identity = %#v, want t3-code / claude-code-t3-code / 0.3.276", detection)
+	// }
+	if detection.Entrypoint != "t3-code" || detection.Subclient != "claude-code-t3" || detection.AgentSDKVersion != "0.3.276" {
+		t.Fatalf("configured detection identity = %#v, want t3-code / claude-code-t3 / 0.3.276", detection)
 	}
 
 	missingBetaHeaders := confirmedClaudeCodeHeaders()
@@ -748,4 +861,46 @@ func TestDetectClaudeCodeRequestAcceptsBackgroundSessionXApp(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDetectClaudeCodeRequestMatchesBillingEntrypointExactly(t *testing.T) {
+	titleBetas, titlePayload := measuredClaudeCodeAgentSDKHaiku55TitleFixture()
+	for _, tc := range []struct {
+		name       string
+		entrypoint string
+		billing    string
+		want       bool
+	}{
+		{name: "sdk-ts exact", entrypoint: "sdk-ts", billing: "cc_entrypoint=sdk-ts", want: true},
+		{name: "sdk-ts trailing semicolon", entrypoint: "sdk-ts", billing: "cc_entrypoint=sdk-ts;", want: true},
+		{name: "sdk-ts cch", entrypoint: "sdk-ts", billing: "cc_entrypoint=sdk-ts; cch=00000;", want: true},
+		{name: "cli exact", entrypoint: "cli", billing: "cc_entrypoint=cli", want: true},
+		{name: "sdk-ts suffix", entrypoint: "sdk-ts", billing: "cc_entrypoint=sdk-ts-x"},
+		{name: "sdk-ts suffix cch", entrypoint: "sdk-ts", billing: "cc_entrypoint=sdk-ts-x; cch=00000;"},
+		{name: "cli suffix", entrypoint: "cli", billing: "cc_entrypoint=cli-extra"},
+		{name: "shadow-code exact", entrypoint: "shadow-code", billing: "cc_entrypoint=shadow-code", want: true},
+		{name: "t3-code exact", entrypoint: "t3-code", billing: "cc_entrypoint=t3-code", want: true},
+		{name: "shadow-code suffix", entrypoint: "shadow-code", billing: "cc_entrypoint=shadow-code-extra"},
+		{name: "t3-code suffix", entrypoint: "t3-code", billing: "cc_entrypoint=t3-code-extra"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := measuredClaudeCodeHelperHeaders(titleBetas)
+			userAgent := "claude-cli/2.1.304 (external, " + tc.entrypoint + ", agent-sdk/0.3.276)"
+			if tc.entrypoint == "cli" {
+				userAgent = "claude-cli/2.1.304 (external, cli)"
+			}
+			headers.Set("User-Agent", userAgent)
+			headers.Set("X-Stainless-Package-Version", "0.128.0")
+			headers.Del("X-Client-Request-Id")
+			payload := []byte(strings.Replace(string(titlePayload), "cc_entrypoint=sdk-ts", tc.billing, 1))
+
+			// The floor is the configured claude-header-defaults.user-agent (design.rev.md section 1.2): configure it at the test's 2.1.304, and list the custom labels as native.
+			cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: "claude-cli/2.1.304 (external, cli)", NativeEntrypoints: []string{"shadow-code", "t3-code"}}}
+			// detection := DetectClaudeCodeRequest(headers, payload, false)
+			detection := DetectClaudeCodeRequest(headers, payload, false, cfg)
+			if detection.Confirmed != tc.want || detection.HelperProfile != tc.want || detection.ConfirmedShape != tc.want {
+				t.Errorf("Confirmed=%t HelperProfile=%t ConfirmedShape=%t, want all %t", detection.Confirmed, detection.HelperProfile, detection.ConfirmedShape, tc.want)
+			}
+		})
+	}
 }

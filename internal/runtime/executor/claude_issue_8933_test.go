@@ -93,7 +93,7 @@ func TestClaudeIssue8933_CleanToolUseAvoidsRootLookups(t *testing.T) {
 	)
 	allocs := testing.AllocsPerRun(5, func() {
 		doc := ojson.NewDoc(payload)
-		report, modified = sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false)
+		report, modified = sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false, false)
 		out = doc.Bytes()
 	})
 
@@ -210,7 +210,7 @@ func TestClaudeIssue8933_ToolUseProvenanceSemanticsPreserved(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := ojson.NewDocString(tc.payload)
-			report, modified := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false)
+			report, modified := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false, false)
 			if modified != tc.wantModified {
 				t.Fatalf("modified = %v, want %v (out=%s)", modified, tc.wantModified, doc.String())
 			}
@@ -234,7 +234,7 @@ func TestClaudeIssue8933_ToolUseProvenanceAfterPriorDocEdits(t *testing.T) {
 		t.Fatalf("doc.Set(stream) error = %v", errSet)
 	}
 
-	report, modified := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false)
+	report, modified := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false, false)
 	if !modified {
 		t.Fatalf("expected modified=true")
 	}
@@ -281,7 +281,7 @@ func TestClaudeIssue8933_DuplicateKeysPreserveLegacySemantics(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := ojson.NewDocString(tc.payload)
-			report, modified := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false)
+			report, modified := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false, false)
 			if modified != tc.wantModified {
 				t.Fatalf("modified = %v, want %v (out=%s)", modified, tc.wantModified, doc.String())
 			}
@@ -321,7 +321,7 @@ func BenchmarkSanitizeClaudeMessagesForClaudeUpstreamDoc_LongSession(b *testing.
 					_ = doc.Set("model", "claude-sonnet-4-5")
 					_ = doc.Set("stream", true)
 				}
-				_, modified := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false)
+				_, modified := sanitizeClaudeMessagesForClaudeUpstreamDoc(doc, "claude-sonnet-4-5", false, false)
 				if modified {
 					b.Fatal("expected clean long-session payload not to be modified")
 				}

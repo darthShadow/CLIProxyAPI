@@ -150,15 +150,26 @@ func TestApplyClaudeLegacyDeviceHeadersReplacesInvalidNativeSoftwareSignals(t *t
 
 	ApplyClaudeLegacyDeviceHeaders(request, incoming, nil, true)
 
-	baseline := defaultClaudeDeviceProfile(nil)
-	if got := request.Header.Get("User-Agent"); got != baseline.UserAgent {
-		t.Fatalf("User-Agent = %q, want local baseline %q", got, baseline.UserAgent)
+	// design.rev.md section 1.2 (the floor has no upper bound): claude-cli/999.0.0 is admitted and keeps its own User-Agent.
+	// The same floor (plausibleClaudeCLIVersion) admits the 999.0.0 package and v999.0.0 runtime versions, so all three pass through as sent.
+	// baseline := defaultClaudeDeviceProfile(nil)
+	// if got := request.Header.Get("User-Agent"); got != baseline.UserAgent {
+	// t.Fatalf("User-Agent = %q, want local baseline %q", got, baseline.UserAgent)
+	// }
+	// if got := request.Header.Get("X-Stainless-Package-Version"); got != baseline.PackageVersion {
+	// t.Fatalf("X-Stainless-Package-Version = %q, want %q", got, baseline.PackageVersion)
+	// }
+	// if got := request.Header.Get("X-Stainless-Runtime-Version"); got != baseline.RuntimeVersion {
+	// t.Fatalf("X-Stainless-Runtime-Version = %q, want %q", got, baseline.RuntimeVersion)
+	// }
+	if got := request.Header.Get("User-Agent"); got != incoming.Get("User-Agent") {
+		t.Fatalf("User-Agent = %q, want the admitted incoming %q", got, incoming.Get("User-Agent"))
 	}
-	if got := request.Header.Get("X-Stainless-Package-Version"); got != baseline.PackageVersion {
-		t.Fatalf("X-Stainless-Package-Version = %q, want %q", got, baseline.PackageVersion)
+	if got := request.Header.Get("X-Stainless-Package-Version"); got != incoming.Get("X-Stainless-Package-Version") {
+		t.Fatalf("X-Stainless-Package-Version = %q, want the admitted incoming %q", got, incoming.Get("X-Stainless-Package-Version"))
 	}
-	if got := request.Header.Get("X-Stainless-Runtime-Version"); got != baseline.RuntimeVersion {
-		t.Fatalf("X-Stainless-Runtime-Version = %q, want %q", got, baseline.RuntimeVersion)
+	if got := request.Header.Get("X-Stainless-Runtime-Version"); got != incoming.Get("X-Stainless-Runtime-Version") {
+		t.Fatalf("X-Stainless-Runtime-Version = %q, want the admitted incoming %q", got, incoming.Get("X-Stainless-Runtime-Version"))
 	}
 }
 

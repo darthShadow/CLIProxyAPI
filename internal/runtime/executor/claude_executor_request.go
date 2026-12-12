@@ -1084,9 +1084,26 @@ type claudeRateLimitError struct {
 	headers          http.Header
 }
 
-// Headers returns a copy of the upstream anthropic-ratelimit-* response headers
-// so header passthrough can forward them on a 429. Other upstream headers are
-// omitted; Retry-After remains governed by the trusted-deadline pipeline.
+// claudeClientErrorHeaders keeps the upstream error headers Claude Code reads:
+// the anthropic-ratelimit family, Retry-After, request-id, and x-should-retry.
+// It returns nil when none is present.
+func claudeClientErrorHeaders(headers http.Header) http.Header {
+	var out http.Header
+	for key, values := range headers {
+		lower := strings.ToLower(key)
+		if len(values) == 0 || !strings.HasPrefix(lower, "anthropic-ratelimit-") && lower != "retry-after" && lower != "request-id" && lower != "x-should-retry" {
+			continue
+		}
+		if out == nil {
+			out = http.Header{}
+		}
+		out[http.CanonicalHeaderKey(key)] = append([]string(nil), values...)
+	}
+	return out
+}
+
+// Headers returns a copy of the client-visible upstream response headers
+// (claudeClientErrorHeaders) so header passthrough can forward them on a 429.
 func (e *claudeRateLimitError) Headers() http.Header {
 	if e == nil || len(e.headers) == 0 {
 		return nil
@@ -1103,27 +1120,6 @@ func (e *claudeRateLimitError) IsCredentialScoped() bool {
 
 func (e *claudeRateLimitError) IsRequestScoped() bool {
 	return false
-}
-
-// extractClaudeRateLimitHeaders copies only headers whose name starts
-// case-insensitively with "anthropic-ratelimit-" and carry at least one value.
-// It returns nil when no matching headers are present.
-func extractClaudeRateLimitHeaders(headers http.Header) http.Header {
-	var out http.Header
-	for name, values := range headers {
-		trimmed := strings.TrimSpace(name)
-		if len(values) == 0 || !strings.HasPrefix(strings.ToLower(trimmed), "anthropic-ratelimit-") {
-			continue
-		}
-		if out == nil {
-			out = make(http.Header)
-		}
-		canonical := http.CanonicalHeaderKey(trimmed)
-		for _, value := range values {
-			out.Add(canonical, value)
-		}
-	}
-	return out
 }
 
 // classifyClaudeUpstreamError promotes upstream refusals that no other credential
@@ -1146,23 +1142,19 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 		retryAfter = helps.ParseClaudeRateLimitResetForError(headers, body, time.Now())
 	}
 	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
+	clientHeaders := claudeClientErrorHeaders(headers)
 	if statusCode == http.StatusTooManyRequests {
 		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
-			return &claudeRateLimitError{
-				statusErr:        err,
-				credentialScoped: true,
-				headers:          extractClaudeRateLimitHeaders(headers),
-			}
+			return &claudeRateLimitError{statusErr: err, credentialScoped: true, headers: clientHeaders}
 		}
 		if claudeBodyIndicatesFastModeCredits(body) {
 			return claudeEntitlementError{err}
 		}
 		// Ordinary model-level Claude 429 (not a unified 5h/7d rejection)
-		return &claudeRateLimitError{
-			statusErr:        err,
-			credentialScoped: false,
-			headers:          extractClaudeRateLimitHeaders(headers),
-		}
+		return &claudeRateLimitError{statusErr: err, credentialScoped: false, headers: clientHeaders}
+	}
+	if clientHeaders != nil {
+		return statusErrWithHeaders{statusErr: err, headers: clientHeaders}
 	}
 	return err
 }
@@ -1589,15 +1581,20 @@ func applyClaudeHeadersWithDeviceProfile(
 			if countTokens {
 				baseBetas = withClaudeCountTokensOAuthBeta(baseBetas)
 			} else {
-				isSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, body)
-				isProbe := helps.IsClaudeProbeOrHelperRequest(body)
-				subagent1h := isSubagent && helps.ClaudeSubagentRequests1h(incomingHeaders, body)
-				includeExtendedCacheTTL = !helperProfile && (!isSubagent || subagent1h) && !isProbe
+				// The TTL beta goes out only when a 1-hour cache marker in the body
+				// needs it.
+				includeExtendedCacheTTL = !helperProfile && helps.ClaudePayloadHas1hTTL(body) && !helps.IsClaudeProbeOrHelperRequest(body)
 				// When merging first-party betas below, let anchor-based merging place
 				// extended-cache-ttl before cache-diagnosis and message-threads instead
 				// of blindly appending it at the end of incomingBetas.
 				baseBetas = withClaudeOAuthCredentialBetas(baseBetas, includeExtendedCacheTTL && !willMergePassthroughFirstParty)
 			}
+			// Upstream's useOAuthBetas branch above now serves helpers too, with no
+			// extended-cache-ttl, so this fork branch is unreachable.
+			// } else if useOAuthBetas {
+			// 	// A helper that reached the proxy with the proxy's own key, such as the
+			// 	// Agent SDK session title, has no OAuth beta; the OAuth credential needs it.
+			// 	baseBetas = withClaudeOAuthCredentialBetas(baseBetas, false)
 		}
 		if willMergePassthroughFirstParty {
 			passthroughEntrypoint := claudePassthroughEntrypoint(body, incomingHeaders)
@@ -1615,7 +1612,11 @@ func applyClaudeHeadersWithDeviceProfile(
 	if preserveCallerFingerprint && advisorNeeded {
 		baseBetas = withClaudeAdvisorToolBeta(baseBetas)
 	}
-	if !claudeRequestSupportsEffort(body, nil) && !preserveThreadCapabilities {
+	// A confirmed native client decides effort support itself: Claude Code
+	// 2.1.295 sends effort-2025-11-24 on its Haiku 5.5 session title, a body that
+	// claudeRequestSupportsEffort rejects as a Haiku model and as a helper.
+	keepClientEffort := confirmedClaudeCode && claudeRequestedBetas(incomingBetas, nil)[claudeEffortBeta]
+	if !keepClientEffort && !claudeRequestSupportsEffort(body, nil) && !preserveThreadCapabilities {
 		baseBetas = withoutClaudeBeta(baseBetas, claudeEffortBeta)
 	}
 	existingSet := make(map[string]bool)
@@ -1736,7 +1737,8 @@ func applyClaudeHeadersWithDeviceProfile(
 		reqProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
 		if !preserveThreadCapabilities {
 			// Per-turn gating remains unchanged outside caller-declared Threads.
-			if !claudeRequestSupportsEffort(body, nil) {
+			// if !claudeRequestSupportsEffort(body, nil) {
+			if !keepClientEffort && !claudeRequestSupportsEffort(body, nil) {
 				baseBetas = withoutClaudeBeta(baseBetas, claudeEffortBeta)
 			}
 			if reqProbeOrHelper && !helperProfile {
@@ -1923,6 +1925,7 @@ func applyClaudeHeadersWithDeviceProfile(
 			"X-Claude-Code-Prev-Tool-Durations",
 			"X-Claude-Code-Compaction",
 			"X-Claude-Code-Context-Compacted",
+			"X-Cc-Compaction-Request",
 		} {
 			if val := helps.HeaderValueCaseInsensitive(incomingHeaders, hdr); val != "" {
 				r.Header.Set(hdr, val)
@@ -2044,6 +2047,7 @@ func applyClaudeHeadersWithDeviceProfile(
 // for one of the three request paths to drift away from the others, which is
 // exactly how the streaming and non-streaming beta sets diverged before.
 func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	helps.ApplyClaudeRequestGzip(req, zeroClaudeBillingCCH)
 	applyClaudeWireHeaderCasing(req)
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
 	return client.Do(req)

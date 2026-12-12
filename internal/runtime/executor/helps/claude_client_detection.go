@@ -54,6 +54,11 @@ var claudeCodeSubclientByEntrypoint = map[string]string{
 	"ssh-remote":                "claude-ssh-remote",
 	"claude-coworker":           "claude-coworker",
 	"claude-coworker-terminal":  "claude-coworker-terminal",
+	// User-set CLAUDE_CODE_ENTRYPOINT labels, measured on Claude Code 2.1.310-2.1.311:
+	// interactive and Agent SDK requests keep the stock request shapes, and -p
+	// requests carry the label in the User-Agent and billing.
+	"shadow-code": "claude-code-shadow",
+	"t3-code":     "claude-code-t3",
 }
 
 // Only product surfaces with verified 2.1.220+ wire behavior are eligible for
@@ -186,7 +191,9 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
 	detection.MetadataUserID = metadataUserID.Exists() && metadataUserID.Type == ojson.String && isValidUserID(metadataUserID.String())
 	detection.NativeClient = isNativeClaudeEntrypoint(entrypoint, cfg)
 	standardSignals := detection.XAppCLI && detection.UserAgent && detection.BetasPresent && (countTokens || detection.MetadataUserID)
-	detection.HelperProfile = detection.NativeClient && matchesMeasuredClaudeCodeHelperProfile(headers, payload, countTokens, detection, cfg)
+	// detection.HelperProfile = detection.NativeClient && matchesMeasuredClaudeCodeHelperProfile(headers, payload, countTokens, detection, cfg)
+	detection.HelperProfile = detection.NativeClient && (matchesMeasuredClaudeCodeHelperProfile(headers, payload, countTokens, detection, cfg) ||
+		matchesClaudeHelperEnvelope(headers, payload, countTokens, detection))
 	detection.StrongSignals = standardSignals || detection.HelperProfile
 	detection.Confirmed = detection.StrongSignals && detection.NativeClient
 	detection.ConfirmedShape = detection.StrongSignals ||
@@ -382,8 +389,17 @@ func measuredClaudeCodeBillingAndIdentityMatch(payload []byte, entrypoint string
 	if !strings.HasPrefix(billing, "x-anthropic-billing-header:") || !strings.Contains(billing, "cc_version=") {
 		return false
 	}
-	if entrypoint != "" && !strings.Contains(billing, "cc_entrypoint="+entrypoint) {
-		return false
+	if entrypoint != "" {
+		matched := false
+		for _, field := range strings.Split(strings.TrimPrefix(billing, "x-anthropic-billing-header:"), ";") {
+			if strings.TrimSpace(field) == "cc_entrypoint="+entrypoint {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
 	}
 	if strings.Contains(billing, " cch=") && !measuredClaudeBillingCCH(billing) {
 		return false
