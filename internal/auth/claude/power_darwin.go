@@ -14,5 +14,8 @@ var ReadClaudeSystemState = func(ctx context.Context) ([]byte, error) {
 }
 
 func claudeRefreshReadiness(ctx context.Context) error {
+	if accessTokenExpired(ctx) && claudeNetworkAvailable(ctx) {
+		return nil
+	}
 	return baseauth.CheckMacOSRefreshReadiness(ctx, "Claude", ReadClaudeSystemState)
 }

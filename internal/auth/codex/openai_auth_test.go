@@ -98,6 +98,46 @@ func TestRefreshTokensWithRetry_NonRetryableOnlyAttemptsOnce(t *testing.T) {
 	}
 }
 
+func TestRefreshTokensWithRetry_TerminalErrorsAttemptOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "token invalidated", status: http.StatusBadRequest, body: `{"error":{"code":"token_invalidated"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int32
+			auth := &CodexAuth{
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						atomic.AddInt32(&calls, 1)
+						return &http.Response{
+							StatusCode: tc.status,
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+							Header:     make(http.Header),
+							Request:    req,
+						}, nil
+					}),
+				},
+			}
+
+			_, err := auth.RefreshTokensWithRetry(context.Background(), "terminal_"+tc.name, 3)
+			if err == nil {
+				t.Fatalf("expected error for terminal refresh failure")
+			}
+			// A listed code is a rejection. An unlisted 400 is an unknown outcome, which also stops
+			// after one attempt but asks the operator to reconcile the refresh result.
+			if IsRefreshOutcomeUnknown(err) {
+				t.Fatalf("expected a definitive rejection, got an unknown refresh outcome: %v", err)
+			}
+			if got := atomic.LoadInt32(&calls); got != 1 {
+				t.Fatalf("expected 1 refresh attempt, got %d", got)
+			}
+		})
+	}
+}
+
 func TestRefreshTokens_DeduplicatesConcurrentRefreshAcrossInstances(t *testing.T) {
 	resetCodexRefreshGroupForTest()
 	t.Cleanup(resetCodexRefreshGroupForTest)

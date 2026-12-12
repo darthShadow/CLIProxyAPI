@@ -629,6 +629,12 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 		return nil, fmt.Errorf("failed to parse token response: %w", err)
 	}
 
+	// A reply without an access token cannot serve a request; the refresh token
+	// it came with may already be spent, so the error is plain and never replayed.
+	if strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, fmt.Errorf("token refresh response is missing access_token")
+	}
+
 	clearClaudeRefreshBlockedUntil(refreshToken)
 	if strings.TrimSpace(tokenResp.RefreshToken) == "" {
 		tokenResp.RefreshToken = refreshToken
@@ -697,8 +703,12 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 }
 
 // RefreshTokensWithRetry refreshes tokens with automatic retry logic.
-// This method implements exponential backoff retry logic for token refresh operations,
-// providing resilience against temporary network or service issues.
+// This method implements linear backoff (1 s, then 2 s) retry logic for token refresh
+// operations, providing resilience against temporary network or service issues.
+// // This method implements exponential backoff retry logic for token refresh operations,
+// // providing resilience against temporary network or service issues.
+// The final error says how many attempts ran and, after one attempt, whether the
+// request could have reached Anthropic and spent the single-use refresh token.
 //
 // Parameters:
 //   - ctx: The context for the request
@@ -713,6 +723,7 @@ func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken st
 		maxRetries = 1
 	}
 	var lastErr error
+	attempts := 0
 
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		if attempt > 0 {
@@ -732,6 +743,7 @@ func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken st
 			return nil, err
 		}
 
+		attempts++
 		lastErr = err
 		log.Warnf("Token refresh attempt %d failed: %v", attempt+1, err)
 		if !isClaudeRefreshRetryable(err) {
@@ -739,7 +751,17 @@ func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken st
 		}
 	}
 
-	return nil, fmt.Errorf("token refresh failed after %d attempts: %w", maxRetries, lastErr)
+	// return nil, fmt.Errorf("token refresh failed after %d attempts: %w", maxRetries, lastErr)
+	var httpErr *refreshHTTPError
+	switch {
+	case attempts == 1 && !errors.As(lastErr, &httpErr) && strings.Contains(lastErr.Error(), "claude oauth tls:"):
+		// Every dial, ClientHello, and handshake error carries the marker, so no
+		// HTTP request was sent and the refresh token is intact.
+		return nil, fmt.Errorf("token refresh failed after 1 attempt; the request did not reach Anthropic: %w", lastErr)
+	case attempts == 1 && !errors.As(lastErr, &httpErr):
+		return nil, fmt.Errorf("token refresh failed after 1 attempt; not retried because the request may have reached Anthropic and spent the refresh token: %w", lastErr)
+	}
+	return nil, fmt.Errorf("token refresh failed after %d attempt(s): %w", attempts, lastErr)
 }
 
 // UpdateTokenStorage updates an existing token storage with new token data.

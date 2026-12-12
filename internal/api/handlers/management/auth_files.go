@@ -849,6 +849,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			entry["next_refresh_after"] = auth.NextRefreshAfter.UTC().Format(time.RFC3339)
 		}
 		entry["requires_sign_in"] = auth.RequiresSignIn
+		entry["renewal_health"] = coreauth.RenewalHealth(auth)
 		claudeAccountOnHoldDisabled := coreauth.HasClaudeAccountOnHoldDisabled(auth)
 		if statusMessage == "" && claudeAccountOnHoldDisabled {
 			statusMessage = coreauth.ClaudeAccountOnHoldErrorCode

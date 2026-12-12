@@ -498,6 +498,22 @@ func ReadMetadataHomeCloakExtensions(metadata *map[string]any) (entrypoint, syst
 	return strings.TrimSpace(entrypoint), systemPromptPrefix, strings.TrimSpace(cacheTTL)
 }
 
+// ReadMetadataBool reads a bool-valued metadata entry under the metadata
+// lock, so it cannot observe a map being concurrently written by another path.
+func ReadMetadataBool(metadata *map[string]any, key string) bool {
+	if metadata == nil {
+		return false
+	}
+	claudeDevicePoolMu.Lock()
+	defer claudeDevicePoolMu.Unlock()
+
+	if *metadata == nil {
+		return false
+	}
+	value, _ := (*metadata)[key].(bool)
+	return value
+}
+
 // StoreMetadataString writes a string-valued metadata entry under the metadata
 // lock, initializing the map when needed. Empty values are skipped so callers can
 // forward optional fields without erasing a previously resolved value.

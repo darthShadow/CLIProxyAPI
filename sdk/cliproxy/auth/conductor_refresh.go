@@ -2544,6 +2544,9 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	shouldUnschedule := false
 	tosViolationRefresh := false
 	accountOnHoldRefresh := false
+	// Claude renewal signal state; see fork_renewal_signal.go.
+	upstreamWarned := false
+	renewalRejected := false
 	var disabledSnapshot *Auth
 	var schedulerSnapshot *Auth
 	m.mu.Lock()
@@ -2561,6 +2564,10 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		tosViolationUnauth := isTOSViolationResultError(sanitizedRefreshErr)
 		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(current)
 		if wasTerminalUnauthorized && !forceRefresh && !tosViolationUnauth && !accountOnHoldRefresh {
+			if isTerminalRefreshError(current, err) || isInvalidGrantError(err) {
+				recordRejectedRefreshTokens(current, err)
+			}
+			logClaudeRenewalFailure(current, err, now)
 			if failedAccessToken != "" && recordRejectedTokenOnAuth(current, failedAccessToken) {
 				current.Generation++
 				current.UpdatedAt = now
@@ -2638,6 +2645,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			if m.scheduler != nil {
 				schedulerSnapshot = current.Clone()
 			}
+			logClaudeRenewalFailure(current, err, now)
 			m.mu.Unlock()
 			if m.scheduler != nil && schedulerSnapshot != nil {
 				m.scheduler.upsertAuth(schedulerSnapshot)
@@ -2736,6 +2744,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			persistClaudeAccountOnHoldMetadata(current)
 			shouldUnschedule = true
 			disabledSnapshot = current.Clone()
+			upstreamWarned = true
 			log.Warnf("credential refresh failed for %s (%s): %s; disabling restricted credential", current.Provider, current.ID, sanitizedRefreshErr.Message)
 		} else if isDisabled && invalidGrant {
 			current.Unavailable = true
@@ -2743,11 +2752,13 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			current.NextRefreshAfter = time.Time{}
 			current.RefreshFailures = 0
 			current.StatusMessage = "disabled (invalid grant)"
+			renewalRejected = markRenewalRejected(current)
 			shouldUnschedule = true
 		} else if isDisabled && terminalRefresh {
 			current.Unavailable = true
 			current.Status = StatusDisabled
 			current.RefreshFailures = 0
+			renewalRejected = markRenewalRejected(current)
 			if current.StatusMessage == "" {
 				current.StatusMessage = "disabled"
 			}
@@ -2783,6 +2794,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			current.NextRefreshAfter = time.Time{}
 			current.NextRetryAfter = time.Time{}
 			current.RefreshFailures = 0
+			renewalRejected = markRenewalRejected(current)
 			current.LastError = &Error{Code: "unauthorized", Message: sanitizedRefreshErr.Message, HTTPStatus: http.StatusUnauthorized}
 			if unauthorized && !invalidGrant {
 				current.StatusMessage = "unauthorized"
@@ -2797,6 +2809,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 				current.NextRefreshAfter = time.Time{}
 				current.NextRetryAfter = time.Time{}
 				current.RefreshFailures = 0
+				renewalRejected = markRenewalRejected(current)
 				current.LastError = refreshAccessError(current, sanitizedRefreshErr.Message, accessTokenRejected, wasTerminalUnauthorized)
 				if current.LastError.Code == "refresh_outcome_unknown" {
 					current.StatusMessage = current.LastError.Message
@@ -2815,6 +2828,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 					shouldUnschedule = true
 				}
 			} else if invalidGrant {
+				renewalRejected = current.RefreshFailures == 0
 				current.RefreshFailures++
 				current.NextRefreshAfter = now.Add(invalidGrantBackoffDuration(current.RefreshFailures))
 				current.StatusMessage = "invalid grant (retrying)"
@@ -2846,12 +2860,15 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			}
 			if !current.Unavailable && current.RenewalWarnedRefreshToken != warnKey {
 				current.RenewalWarnedRefreshToken = warnKey
+				upstreamWarned = true
+				renewalRejected = true
 				log.Warnf("credential refresh failed for %s (%s): %s; retaining active credential as access token is unexpired", current.Provider, current.ID, sanitizedRefreshErr.Message)
 			}
 		} else {
 			// Access token remains valid. Preserve current in-flight/cooldown status without overwrite.
 			nextRetry := now.Add(refreshFailureBackoff)
 			if invalidGrant {
+				renewalRejected = current.RefreshFailures == 0
 				current.RefreshFailures++
 				nextRetry = now.Add(invalidGrantBackoffDuration(current.RefreshFailures))
 			} else {
@@ -2864,6 +2881,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			shouldReschedule = true
 
 			if !current.Unavailable {
+				upstreamWarned = true
 				log.Warnf("credential refresh failed for %s (%s): %s; retaining active credential as access token is unexpired", current.Provider, current.ID, sanitizedRefreshErr.Message)
 			}
 		}
@@ -2874,6 +2892,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 				}
 			}
 		}
+		logClaudeRenewalSignal(current, sanitizedRefreshErr.Message, upstreamWarned, renewalRejected, now)
 		m.auths[id] = current
 		if shouldUnschedule || tosViolationRefresh || accountOnHoldRefresh || hasUnauthorizedAuthFailure(current) || (current.LastError != nil && current.LastError.Code == "refresh_outcome_unknown" && current.Unavailable) {
 			m.notifyAuthChangeLocked(id)

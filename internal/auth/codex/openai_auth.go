@@ -67,7 +67,7 @@ func NewCodexAuthWithProxyURL(cfg *config.Config, proxyURL string) *CodexAuth {
 		journal = &FileRefreshJournal{Dir: cfg.AuthDir}
 	}
 	return &CodexAuth{
-		httpClient:        util.SetProxy(&sdkCfg, &http.Client{}),
+		httpClient:        util.SetProxy(&sdkCfg, &http.Client{CheckRedirect: util.RefuseRedirect}),
 		siwcAgentNameHint: agentNameHint,
 		refreshJournal:    journal,
 	}
@@ -386,6 +386,7 @@ func isNonRetryableRefreshErr(err error) bool {
 		"refresh_token_reused",
 		"refresh_token_expired",
 		"refresh_token_invalidated",
+		"token_invalidated",
 		"token_revoked",
 		"invalid_grant",
 		"invalid_client",
