@@ -400,6 +400,8 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	}
 	if pinnedAuthID := pinnedAuthIDFromContext(ctx); pinnedAuthID != "" {
 		meta[coreexecutor.PinnedAuthMetadataKey] = pinnedAuthID
+	} else if pinnedLogin := pinnedLoginFromGin(ginCtx); pinnedLogin != "" {
+		meta[coreexecutor.PinnedAuthMetadataKey] = pinnedLogin
 	}
 	if excludedAuthIDs := excludedAuthIDsFromContext(ctx); len(excludedAuthIDs) > 0 {
 		meta[coreexecutor.ExcludedAuthIDsMetadataKey] = excludedAuthIDs
