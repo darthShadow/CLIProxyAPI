@@ -930,10 +930,26 @@ func convertClaudeFunctionToolToCodex(toolResult ojson.Result, toolNameMap map[s
 	if ojson.GetBytesNoCopy([]byte(normalizedParams), "$schema").Exists() {
 		_ = toolDoc.Delete("parameters.$schema")
 	}
-	if strict := toolResult.Get("strict").Type; strict != ojson.False && (codex || strict != ojson.True) {
-		_ = toolDoc.Set("strict", false)
+	// A Codex function tool carries only function fields; server-tool fields such
+	// as max_uses are dropped. The tool is rebuilt from the allowed top-level keys,
+	// matched as literal names, because a path reads '.', ':', '*', and '?' in a
+	// key name as path syntax.
+	functionDoc := ojson.NewDocString(`{}`)
+	ojson.ParseBytes(toolDoc.Bytes()).ForEach(func(key, value ojson.Result) bool {
+		switch key.String() {
+		case "type", "name", "description", "parameters", "strict":
+			_ = functionDoc.SetRawBytes(key.String(), []byte(value.Raw))
+		}
+		return true
+	})
+	if strict := functionDoc.Get("strict").Type; strict != ojson.False && (codex || strict != ojson.True) {
+		_ = functionDoc.Set("strict", false)
 	}
-	return toolDoc.Bytes()
+	// if strict := toolResult.Get("strict").Type; strict != ojson.False && (codex || strict != ojson.True) {
+	// _ = toolDoc.Set("strict", false)
+	// }
+	// return toolDoc.Bytes()
+	return functionDoc.Bytes()
 }
 
 func ensureClaudeDeclaredToolsIndexed(toolsResult ojson.Result, declaredToolsByName *map[string]ojson.Result, declaredToolsIndexed *bool) {

@@ -283,6 +283,11 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 			return resp, errClearReplay
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
+		// A billing or permission failure goes back with the upstream status,
+		// headers, and body unchanged: no retry, account move, or cooldown.
+		if billingPassthroughStatus(httpResp.StatusCode) {
+			return resp, newClaudeFastDirectResponseError(httpResp, b)
+		}
 		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
 		return resp, err
 	}
@@ -576,6 +581,11 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
+		// A billing or permission failure goes back with the upstream status,
+		// headers, and body unchanged: no retry, account move, or cooldown.
+		if billingPassthroughStatus(httpResp.StatusCode) {
+			return resp, newClaudeFastDirectResponseError(httpResp, b)
+		}
 		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
 		return resp, err
 	}

@@ -5,8 +5,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -42,5 +47,62 @@ func TestRelease1ClaudeCountTokensBillingPassesThrough(t *testing.T) {
 			Headers:         release1ClaudeHeaders(release1ClaudeUA),
 		})
 		release1RequireDirectBilling(t, "count_tokens", errCount, status, body)
+	}
+}
+
+func TestRelease1CodexBillingErrorsPassThroughUnchanged(t *testing.T) {
+	body := `{"error":{"type":"fixture_billing","code":"fixture_code","message":"fixture"},"future_error":1}`
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden} {
+		var hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("X-Upstream-Marker", "kept")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+		auth := &cliproxyauth.Auth{
+			ID:         "release1-codex-billing",
+			Provider:   "codex",
+			Attributes: map[string]string{"base_url": server.URL},
+			Metadata:   map[string]any{"access_token": "fake-access-token", "account_id": "acct-1"},
+		}
+		payload := []byte(`{"model":"gpt-6.1-sol","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+		request := cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: payload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: payload}
+		executor := NewCodexAutoExecutor(&config.Config{})
+		_, errExecute := executor.Execute(context.Background(), auth, request, opts)
+		release1RequireDirectBilling(t, "codex Execute", errExecute, status, body)
+		_, errStream := executor.ExecuteStream(context.Background(), auth, request, opts)
+		release1RequireDirectBilling(t, "codex ExecuteStream", errStream, status, body)
+		if got := hits.Load(); got != 2 {
+			t.Fatalf("upstream sends = %d, want 2 (one per call, no retry)", got)
+		}
+		server.Close()
+	}
+}
+
+func TestRelease1CodexCompactBillingErrorsPassThroughUnchanged(t *testing.T) {
+	body := `{"error":{"type":"fixture_billing","code":"fixture_code","message":"fixture"},"future_error":1}`
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden} {
+		var hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if !strings.HasSuffix(r.URL.Path, "/responses/compact") {
+				t.Errorf("path = %q, want /responses/compact suffix", r.URL.Path)
+			}
+			w.Header().Set("X-Upstream-Marker", "kept")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+		t.Cleanup(server.Close)
+		auth := &cliproxyauth.Auth{ID: "release1-codex-compact-billing", Provider: "codex", Attributes: map[string]string{"base_url": server.URL}, Metadata: map[string]any{"access_token": "fake-access-token", "account_id": "acct-1"}}
+		payload := []byte(`{"model":"gpt-6.1-sol","input":[{"role":"user","content":"hi"}]}`)
+		_, err := NewCodexAutoExecutor(&config.Config{}).Execute(context.Background(), auth, cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: payload}, cliproxyexecutor.Options{Alt: "responses/compact", SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: payload})
+		release1RequireDirectBilling(t, "codex compact", err, status, body)
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("upstream sends = %d, want 1", got)
+		}
 	}
 }

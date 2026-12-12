@@ -438,6 +438,11 @@ type CodexConfig struct {
 	// for Codex Sign in with ChatGPT (SIWC) OAuth authorization and API requests.
 	// Defaults to "CLIProxyAPI".
 	SignInWithChatGPTIdentifier string `yaml:"signin-with-chatgpt-identifier,omitempty" json:"signin-with-chatgpt-identifier,omitempty"`
+	// RefuseExhaustedIncludedUsage refuses GPT requests on an OAuth credential
+	// while a read of the account's usage endpoint, or the latest response
+	// headers, show included usage exhausted, and while the usage is unknown,
+	// so no request can draw on purchased credits.
+	RefuseExhaustedIncludedUsage bool `yaml:"refuse-exhausted-included-usage" json:"refuse-exhausted-included-usage"`
 }
 
 // WebsocketCompressionEnabled reports whether WebSocket compression is enabled.
